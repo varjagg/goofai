@@ -1,0 +1,16 @@
+Oslo is the capital of Norway. It is a city in Europe. Norway is a country in Europe.
+Tokyo is the capital of Japan. It is a city in Asia. Japan is a country in Asia.
+The capital of Peru is Lima. Peru is a country in South America.
+
+A swift is a bird. It has wings. It has a keel. It has asymmetric flight feathers. It can fly.
+A swallow is a bird. It has wings. It has a keel. It has asymmetric flight feathers. It can fly.
+An ostrich is a bird. It has wings. It cannot fly.
+A bat is a mammal. It is not a bird. It has wings. It can fly.
+A robin is a bird. It has wings. It has a keel.
+
+Mercury is smaller than Mars. Mars is smaller than Venus. Mercury is smaller than Venus.
+Earth is smaller than Neptune. Neptune is smaller than Saturn. Earth is smaller than Saturn.
+Ice is colder than water. Water is colder than steam. Ice is colder than steam.
+Winter is colder than spring. Spring is colder than summer. Winter is colder than summer.
+Copper is denser than iron. Iron is denser than aluminium. Copper is denser than aluminium.
+Gold is denser than lead. Lead is denser than copper.

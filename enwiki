@@ -1,0 +1,39 @@
+#!/bin/sh
+# Fetch the current English Wikipedia snapshot once, then stay on that date.
+set -eu
+if [ "$#" != 1 ] || [ ! -d "$1" ]; then
+    echo 'Usage: ./enwiki EXISTING-DIRECTORY  (stores both dumps and enwiki.sqlite)' >&2
+    exit 2
+fi
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd -- "$1"
+host=https://dumps.wikimedia.org/enwiki
+manifest=enwiki-shards.sha1
+if [ ! -s "$manifest" ]; then
+    curl -fLsS --retry 4 "$host/latest/enwiki-latest-sha1sums.txt" -o "$manifest.part"
+    awk '$2 ~ /^enwiki-[0-9]+-pages-articles-multistream[0-9]+\.xml-p[0-9]+p[0-9]+\.bz2$/ {
+             split($2,p,"-p"); split(p[3],n,"p"); print n[1],$1,$2
+         }' "$manifest.part" | LC_ALL=C sort -n | cut -d' ' -f2- > "$manifest.sorted"
+    [ -s "$manifest.sorted" ] || { echo 'No Wikimedia article shards found.' >&2; exit 1; }
+    mv "$manifest.sorted" "$manifest"
+fi
+verify() {
+    printf '%s  %s\n' "$digest" "$1" | shasum -a 1 -c - >/dev/null
+}
+while read -r digest file; do
+    printf '%s\n' "$file" | grep -Eq '^enwiki-[0-9]{8}-pages-articles-multistream[0-9]+\.xml-p[0-9]+p[0-9]+\.bz2$' ||
+        { echo "Invalid shard name in $manifest" >&2; exit 1; }
+    datepart=$(printf '%s' "$file" | cut -d- -f2)
+    if [ ! -f "$file" ]; then
+        echo "Fetching $file"
+        if [ ! -f "$file.part" ] || ! verify "$file.part" 2>/dev/null; then
+            curl -fL --retry 4 -C - -o "$file.part" "$host/$datepart/$file"
+        fi
+        verify "$file.part" || { echo "Checksum failed for $file.part" >&2; exit 1; }
+        mv "$file.part" "$file"
+    else
+        verify "$file" || { echo "Checksum failed for $file" >&2; exit 1; }
+    fi
+    "$here/chat" --index "$PWD/enwiki.sqlite" "$PWD/$file" </dev/null
+done < "$manifest"
+printf 'Ready. Open with ./chat "%s/enwiki.sqlite"\n' "$PWD"
