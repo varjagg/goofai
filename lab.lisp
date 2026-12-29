@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 (defun explore (operations inputs &key (budget 20) (depth 2))
   "Explore named, pure string transformations. Observe one step from each

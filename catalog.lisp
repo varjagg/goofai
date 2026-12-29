@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; Two passes. Keep the prose on disk and a compact directory of triples in
 ;; memory. Only the neighborhood used for a conversation enters the reasoner.
@@ -12,8 +12,8 @@
 (defun cache-name (input limit type)
   (with-open-file (s input :element-type '(unsigned-byte 8))
     (merge-pathnames
-     (format nil ".tmpai/~D-~D-~A.~A" (file-write-date s) (file-length s) (or limit "all") type)
-     (asdf:system-source-directory :tmpai))))
+     (format nil ".goofai/~D-~D-~A.~A" (file-write-date s) (file-length s) (or limit "all") type)
+     (asdf:system-source-directory :goofai))))
 
 (defun cached-file (target writer &rest dependencies)
   (or (and (probe-file target)
@@ -40,7 +40,7 @@
                               (unless (or (find #\Tab value) (find #\Newline value))
                                 (format out "~C~A~C~A~C~A~%" #\Tab field #\Tab title #\Tab value))))
         (format *error-output* "~&~:D leads extracted.~%" n)))
-    (asdf:system-relative-pathname :tmpai "wiki.lisp")))
+    (asdf:system-relative-pathname :goofai "wiki.lisp")))
 
 (defun index-file (input limit leads)
   (cached-file (cache-name input limit "facts")
@@ -54,7 +54,7 @@
                  (dolist (fact (lead-facts title (subseq line (1+ tab))))
                    (dolist (term fact) (write-char #\Tab out) (write-string term out)))
                  (terpri out))))
-    leads (asdf:system-relative-pathname :tmpai "text.lisp")))
+    leads (asdf:system-relative-pathname :goofai "text.lisp")))
 
 (defun simplewiki-dump ()
   (merge-pathnames "datasets/simplewiki.xml.bz2" (user-homedir-pathname)))
@@ -64,7 +64,7 @@
                                (user-homedir-pathname))))
 
 (defun simplewiki-archive ()
-  (asdf:system-relative-pathname :tmpai ".tmpai/simplewiki.sqlite"))
+  (asdf:system-relative-pathname :goofai ".goofai/simplewiki.sqlite"))
 
 (defun default-database (input limit)
   (when (and (null limit) (member (pathname-type input) '("xml" "bz2") :test #'string-equal))
@@ -77,10 +77,10 @@
   "Use SQLite for full Wikipedia dumps. :ONTOLOGY selects a readable OpenCyc file
 for indexing. :AUTO checks ~/datasets for Simple Wikipedia. :DATABASE NIL reads only leads."
   (when database
-    (unless (fboundp 'index-archive) (asdf:load-system "tmpai/archive"))
+    (unless (fboundp 'index-archive) (asdf:load-system "goofai/archive"))
     (unless (and (equal database (simplewiki-archive)) (probe-file database) (not (probe-file input)))
-      (uiop:symbol-call :tmpai :index-archive database input :limit limit :ontology ontology))
-    (return-from open-catalog (uiop:symbol-call :tmpai :open-archive database)))
+      (uiop:symbol-call :goofai :index-archive database input :limit limit :ontology ontology))
+    (return-from open-catalog (uiop:symbol-call :goofai :open-archive database)))
   (let* ((leads (lead-file input limit))
          (cat (make-catalog :file leads :label (wiki-label input))))
     (with-open-file (in (index-file input limit leads) :external-format :utf-8)

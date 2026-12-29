@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 (defun descriptions (w)
   ;; Close a set of example subjects under all shared, directly observable

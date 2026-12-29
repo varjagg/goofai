@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 (cffi:define-foreign-library libsqlite3
   (:darwin "libsqlite3.dylib")

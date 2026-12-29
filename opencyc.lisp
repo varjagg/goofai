@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; OpenCyc's readable OWL export has one top-level node per indented block.
 ;; Keep each block intact, including restrictions and external mappings. Only

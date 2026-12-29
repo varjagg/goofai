@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; Shared, read-only lexical evidence from the catalog. User statements
 ;; always extend the notebook's own vocabulary, never another dialogue's.

@@ -3,12 +3,12 @@
 ;; sbcl --script run.lisp [paragraphs.txt | dump.xml[.bz2] [pages [subject]] | --lab]
 (require :asdf)
 (unless (find-package :ql) (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
-(asdf:load-asd (merge-pathnames "tmpai.asd" *load-pathname*))
-(ql:quickload :tmpai :silent t)
-(in-package #:tmpai)
+(asdf:load-asd (merge-pathnames "goofai.asd" *load-pathname*))
+(ql:quickload :goofai :silent t)
+(in-package #:goofai)
 
 (defun load-archive ()
-  (ql:quickload "tmpai/archive" :silent t))
+  (ql:quickload "goofai/archive" :silent t))
 
 (defun update-archive (database files)
   (load-archive)

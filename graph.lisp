@@ -1,4 +1,4 @@
-(defpackage #:tmpai
+(defpackage #:goofai
   (:use #:cl)
   (:export #:ask #:chat #:make-dialogue #:open-catalog #:dialog-world
            #:index-archive #:open-archive #:close-catalog #:catalog-count #:ontology-count #:page-xml
@@ -8,7 +8,7 @@
            #:clause #:law-body #:law-head #:law-examples #:law-exceptions #:law-origin
            #:questions #:investigate #:report #:explore #:word-lab
            #:synthesize #:word-operations #:rewrite))
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; A literal is (predicate subject object). Keywords are logic variables.
 ;; "!p" is explicit negation. Neither sign is privileged in the fact store.

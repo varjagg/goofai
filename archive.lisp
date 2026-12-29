@@ -1,22 +1,24 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; The SQLite catalog has the same query interface as the small in-memory
 ;; catalog. Text occupies separate pages so edge joins never read a long article.
 (defstruct (archive (:include catalog)) db current ontology (terms (table)))
 
 (defun archive-info (db)
-  (unless (member (scalar db "SELECT version FROM info") '("tmpai-1" "tmpai-2") :test #'equal)
-    (error "Unsupported tmpai archive format."))
-  (scalar db "SELECT label FROM info"))
+  ;; The project rename left the on-disk schema unchanged.
+  (destructuring-bind (version label) (first (sql db "SELECT version,label FROM info"))
+    (values label (cond ((member version '("goofai-2" "tmpai-2") :test #'equal) t)
+                        ((equal version "tmpai-1") nil)
+                        (t (error "Unsupported goofai archive format ~S." version))))))
 
 (defun open-archive (file)
   "Open an existing archive for chat, including a partially imported one."
   (let ((db (open-db file :read-only t)) cat)
     (unwind-protect
-         (setf cat (make-archive :db db :file file :label (archive-info db)
-                                :ontology (when (scalar db "SELECT 1 FROM sqlite_master WHERE name='cyc_source'")
-                                            (parse-integer (scalar db "SELECT concepts FROM cyc_source")))
-                                :current (equal "tmpai-2" (scalar db "SELECT version FROM info"))))
+         (multiple-value-bind (label current) (archive-info db)
+           (setf cat (make-archive :db db :file file :label label :current current
+                                  :ontology (when (scalar db "SELECT 1 FROM sqlite_master WHERE name='cyc_source'")
+                                              (parse-integer (scalar db "SELECT concepts FROM cyc_source"))))))
       (unless cat (close-db db)))))
 
 (defmethod close-catalog ((cat archive)) (close-db (archive-db cat)))
@@ -124,11 +126,12 @@
                    "CREATE INDEX outgoing ON edge(x,p)"
                    "CREATE INDEX incoming ON edge(y,p)"))
       (sql db ddl))
-    (sql db "INSERT INTO info VALUES('tmpai-2',?)" label)
+    (sql db "INSERT INTO info VALUES('goofai-2',?)" label)
     (sql db "COMMIT"))
-  (unless (equal (archive-info db) label) (error "Use a separate database for ~A." label))
-  (unless (equal "tmpai-2" (scalar db "SELECT version FROM info"))
-    (error "This archive predates sense indexing. Read it with ./chat or index into a new file."))
+  (multiple-value-bind (stored-label current) (archive-info db)
+    (unless (equal stored-label label) (error "Use a separate database for ~A." label))
+    (unless current
+      (error "This archive predates sense indexing. Read it with ./chat or index into a new file.")))
   (sql db "PRAGMA journal_mode=WAL")
   (sql db "PRAGMA cache_size=-65536"))
 

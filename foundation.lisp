@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; The English index is a bridge, not the ontology. Retain the RDF identifiers
 ;; at both ends of each edge, even when two resources have the same label.

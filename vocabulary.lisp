@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; A dimension is a predicate. Its value names are lexical evidence, never
 ;; a license to transfer the value's own taxonomy to its bearer.

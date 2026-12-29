@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; The head is the edge we try to reconstruct. Walk away from its subject,
 ;; looking both for descriptions of that subject and routes to the object.

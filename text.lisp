@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 ;; Keep lexical material as strings. The corpus never goes through READ.
 (defun phrase (s)

@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 (defun wiki-unescape (text)
   (if (not (find #\& text)) text

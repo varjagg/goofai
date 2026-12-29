@@ -1,4 +1,4 @@
-# tmpai
+# goofai
 
 A Common Lisp experiment in symbolic discovery. Give it observations. It invents
 descriptions, looks for rules, generalizes over the rules themselves and proposes
@@ -10,7 +10,7 @@ or remote services.
 
 Run `./chat`. With the files below in `~/datasets/`, the default knowledge
 base combines Wikipedia observations and the OpenCyc class hierarchy in
-`.tmpai/simplewiki.sqlite`. The first import takes several minutes. Subsequent
+`.goofai/simplewiki.sqlite`. The first import takes several minutes. Subsequent
 sessions reuse the database. Everything runs locally with SBCL, Quicklisp,
 CL-PPCRE, CFFI, SQLite 3.35 or newer, `bzip2` and `gzip`.
 
@@ -37,8 +37,8 @@ example of an exclusion inferred from both sources.
 To rebuild separately, choose a new database name and supply both local files.
 
 ```sh
-./chat --index .tmpai/new.sqlite ~/datasets/opencyc-2012-05-10-readable.owl.gz ~/datasets/simplewiki.xml.bz2
-./chat .tmpai/new.sqlite
+./chat --index .goofai/new.sqlite ~/datasets/opencyc-2012-05-10-readable.owl.gz ~/datasets/simplewiki.xml.bz2
+./chat .goofai/new.sqlite
 ```
 
 The importer preserves the original OWL records and indexes names, comments
@@ -101,12 +101,12 @@ The same workflow works with smaller local dumps. From Lisp, load the
 optional system and close the database when finished.
 
 ```lisp
-(asdf:load-asd (truename "tmpai.asd"))
-(ql:quickload "tmpai/archive")
-(tmpai:index-archive "wiki.sqlite" #p"enwiki.xml.bz2" :limit 5000)
-(let ((cat (tmpai:open-archive "wiki.sqlite")))
-  (unwind-protect (tmpai:chat (tmpai:make-dialogue :catalog cat))
-    (tmpai:close-catalog cat)))
+(asdf:load-asd (truename "goofai.asd"))
+(ql:quickload "goofai/archive")
+(goofai:index-archive "wiki.sqlite" #p"enwiki.xml.bz2" :limit 5000)
+(let ((cat (goofai:open-archive "wiki.sqlite")))
+  (unwind-protect (goofai:chat (goofai:make-dialogue :catalog cat))
+    (goofai:close-catalog cat)))
 ```
 
 The optional limit counts articles per input file. Repeat `index-archive`
@@ -116,7 +116,7 @@ without it to continue to the end.
 
 Without the OWL export, a new Simple Wikipedia archive works on its own.
 To query the committed portion during import, open
-`./chat .tmpai/simplewiki.sqlite` in another terminal.
+`./chat .goofai/simplewiki.sqlite` in another terminal.
 
 For Simple Wikipedia dumps named `simplewiki*`, the archive stores the original
 XML of every page in every namespace, including redirects, lists, categories,
@@ -124,12 +124,12 @@ templates and pages with no prose. The chat reports both the total page count
 and the number with indexed prose. Only some sentences yield symbolic facts.
 Chat also reads lists on demand. Try “What does 1924 say about Vladimir Lenin?”
 To retrieve a page by exact title, including its namespace, use
-`(tmpai:page-xml cat "Doctor")` with an open archive.
+`(goofai:page-xml cat "Doctor")` with an open archive.
 
 Use `./chat path/to/dump.xml.bz2 2000` for a smaller slice or try
 `./chat notes.txt`. The notebook and in-memory catalog need only CL-PPCRE
 beyond ASDF. With no limit, other `simplewiki*` dumps use an archive under
-`.tmpai/` and `enwiki*` dumps use a sibling `.sqlite` file.
+`.goofai/` and `enwiki*` dumps use a sibling `.sqlite` file.
 
 Here is a conversation using the local Simple English Wikipedia dump.
 
@@ -310,15 +310,15 @@ sbcl --script run.lisp simplewiki-latest-pages-articles.xml.bz2 2000
 The default corpus is a small, deliberately incomplete set of original
 observations in [notes.txt](notes.txt). The first command shows open questions
 and explains one analogy. The lab studies transformations of strings. Use
-`XDG_CACHE_HOME=/tmp/tmpai-cache` before the command if ASDF's usual cache is
+`XDG_CACHE_HOME=/tmp/goofai-cache` before the command if ASDF's usual cache is
 read-only.
 
 ## Follow a discovery
 
 ```lisp
-(asdf:load-asd (truename "tmpai.asd"))
-(ql:quickload :tmpai)
-(in-package :tmpai)
+(asdf:load-asd (truename "goofai.asd"))
+(ql:quickload :goofai)
+(in-package :goofai)
 
 (defparameter *w* (make-world))
 (read-corpus *w* "notes.txt")

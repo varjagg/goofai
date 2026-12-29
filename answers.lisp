@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 (defstruct (dialogue (:conc-name dialog-))
   (world (make-world)) catalog topic support explanation (offset 0) (generics (table))

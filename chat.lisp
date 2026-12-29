@@ -1,4 +1,4 @@
-(in-package #:tmpai)
+(in-package #:goofai)
 
 (defparameter *help*
   "Try “Tell me about Norway”, “What is its capital?”, “How do you know?” or “Tell me more”.
