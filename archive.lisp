@@ -138,7 +138,10 @@
 (defun archive-page (db title lead body names)
   (let* ((key (string-downcase title)) (topic (phrase title)) (plural (plural-noun topic))
          (seen (table))
-         (id (scalar db "INSERT INTO page(key,title) VALUES(?,?) RETURNING id" key title)))
+         ;; The importer owns this connection. Read its rowid before the
+         ;; next insert so SQLite versions before 3.35 work too.
+         (id (progn (sql db "INSERT INTO page(key,title) VALUES(?,?)" key title)
+                    (sqlite "last_insert_rowid" (db-handle db) :int64))))
     (sql db "INSERT INTO prose VALUES(?,?,?)" id lead body)
     (flet ((emit (fact &optional quote)
              (unless (gethash fact seen)

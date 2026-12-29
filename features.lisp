@@ -187,10 +187,22 @@
   (article cat (or (and (catalog-title cat x) x) (catalog-link cat x)
                    (catalog-link cat (plural-noun x)) x) :prose))
 
+(defun variety-values (cat lex verb pred)
+  ;; An explicit feature verb licenses a comparison in a quotation only.
+  (let ((p (axis-name lex (singular verb))))
+    (cond (p (description-values cat lex (ppcre:regex-replace "([a-z]+)er than " pred "\\1 than ") p))
+          ((member verb '("is" "are") :test #'equal) (description-values cat lex pred))
+          ((member verb '("has" "have") :test #'equal)
+           (ppcre:register-groups-bind (value field) ("([a-z-]+) ([a-z-]+)[.,]?$" pred)
+             (let ((key (axis-name lex field)))
+               (when key (description-values cat lex value key))))))))
+
 (defun describe-features (cat lex base text types report)
   ;; Resolve pronouns only while the topic is active. Lists, qualifications
   ;; and properties of a part can be quoted, but cannot support a proof.
   (let* ((key (ppcre:quote-meta-chars base))
+         (variety (ppcre:create-scanner
+                   (format nil "^(?:the |an? )?([a-z-]+ ~A) ([a-z-]+) (.+)" key)))
          (subject (ppcre:create-scanner
                    (format nil "^(?:(?:on|at|in) [^,]{1,32}?,? )?(?:(?:most|all|some|the|an?) )?(?:~A|~A|~Aes)(?:, [^,]+,)?$"
                            key (ppcre:quote-meta-chars (plural-noun base)) key)))
@@ -200,6 +212,9 @@
           for pronoun = (and active (ppcre:scan "^(?:when |because [^,]+, )?(?:it|they|some) " s))
           do (setf active pronoun)
           when (< 4 (length s) 420) do
+      (ppcre:register-groups-bind (name verb pred) (variety s)
+        (when (feature-noun-p name)
+          (funcall report (variety-values cat lex verb pred) line t name)))
       (let* ((slot (possessor (string-right-trim " ." s) base))
              (field (and slot (axis-name lex (first slot)))))
         (when (and field (ppcre:scan subject (second slot)) (feature-noun-p (third slot)))
@@ -218,7 +233,7 @@
                      (not (ppcre:scan "^(?:not |never |no |called |used |a type of |a kind of )" pred)))
             (let ((limited (or part (not (member verb '("is" "are") :test #'equal))
                                (ppcre:scan "^(?:most|some|on|at|in|because)\\b" head)
-                               (ppcre:scan "\\b(?:usually|normally|often|sometimes|mostly|almost|when|if|but|though|known)\\b| (?:or|as) " (first (ppcre:split " (?:that|which) " s)))
+                               (ppcre:scan "\\b(?:usually|normally|often|sometimes|mostly|almost|when|if|but|though|known|least|less|than)\\b| (?:or|as) " (first (ppcre:split " (?:that|which) " s)))
                                (ppcre:scan " (?:with|on) an? " pred))))
               (when has
                 (ppcre:register-groups-bind (v field)
@@ -282,13 +297,15 @@
          (q (list "is" x :kind))
          (types (loop for ((p key y)) in (catalog-rows cat q :limit 32)
                       when (and (equal p "is") (equal key x)) collect y))
-         rows notes)
+         rows notes varieties)
     (multiple-value-bind (text title) (feature-article cat x)
       (when text
         (describe-features cat lex base text types
-          (lambda (pairs line limited)
-            (loop for (p v) in pairs for row = (list (list p x v) :description title line)
-                  do (if limited (push row notes) (push row rows))))))
+          (lambda (pairs line limited &optional (subject x))
+            (loop for (p v) in pairs for row = (list (list p subject v) :description title line)
+                  do (cond ((not (equal x subject)) (push row varieties))
+                           (limited (push row notes))
+                           (t (push row rows)))))))
       (infobox-values cat lex title
         (lambda (pairs source line)
           (loop for (p v) in pairs unless (find p (append rows notes) :key #'caar :test #'equal)
@@ -299,7 +316,7 @@
     (dolist (row (gethash x (lexicon-references lex)))
       (unless (find (caar row) (append rows notes) :key #'caar :test #'equal)
         (if (member :appearance row) (push row notes) (push row rows))))
-    (cons (nreverse rows) (nreverse notes))))
+    (cons (nreverse rows) (nreconc notes (nreverse varieties)))))
 
 (defun observations (d x)
   (when (dialog-catalog d)
@@ -309,14 +326,24 @@
 (defun feature-rows (d p x)
   (loop for row in (car (observations d x)) when (equal p (caar row)) collect row))
 
-(defun feature-note (d p x &optional value)
-  (let ((evidence (observations d x)))
+(defun feature-note (d p x &optional value (topic x))
+  (let ((evidence (observations d topic)) examples)
     (loop for (f . source) in (append (cdr evidence) (when value (car evidence)))
           when (and (equal p (first f)) (eq (first source) :description)
                     (or (null value) (equal value (third f))
                         (member value (ppcre:split "-" (third f)) :test #'equal))) do
-            (setf (dialog-explanation d) (citation d source f))
-            (return (third source)))))
+            (when (equal x (second f))
+              (setf (dialog-explanation d) (citation d source f))
+              (return-from feature-note (third source)))
+            ;; Keep one quotation per named variety. No value is asserted
+            ;; for the parent, even if all of these descriptions agree.
+            (when (and (equal x topic) (not (assoc (second f) examples :test #'equal)))
+              (push (cons (second f) source) examples)))
+    (when examples
+      (setf examples (first-n (nreverse examples) 3)
+            (dialog-explanation d) (format nil "~{~A~^~%~}"
+              (loop for (nil . ref) in examples collect (citation d ref nil))))
+      (format nil "~{~A~^ ~}" (mapcar #'fourth examples)))))
 
 (defun distinct-values (facts)
   ;; Prefer an attested longer phrase to its components.
@@ -354,6 +381,7 @@
       until (>= (length examples) 2))
     (when examples
       (setf (dialog-support d) evidence)
-      (format nil "For example, ~{~A~^, and ~A~}."
+      (format nil "~@[I don't know whether that holds for ~A in general. ~]For example, ~{~A~^, and ~A~}."
+              (and value x)
               (loop for (words . title) in (nreverse examples)
                     collect (format nil "~A is ~A" title (join words)))))))

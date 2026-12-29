@@ -331,12 +331,15 @@
            (peers (recall d body (1+ budget))))
       (when (and (<= 3 (length peers) budget)
                  (every (lambda (link) (feature-premise-p d link)) peers))
-        (let ((cases
-                (loop for link in peers for z = (second link)
-                      unless (equal z x)
-                        append (distinct-values (recall d (list p z :v))))))
-          (let* ((vs (remove-duplicates (mapcar #'third cases) :test #'equal))
-                 (law (and vs (null (cdr vs)) (examine w (list (list p :x (car vs)) body)))))
+        ;; Keep each peer's answer separate. An unobserved peer leaves a
+        ;; gap in the proposed rule, even if two other peers agree.
+        (let ((value nil))
+          (loop for (nil z) in peers unless (equal z x) do
+            (let ((fs (distinct-values (recall d (list p z :v)))))
+              (unless (and fs (null (cdr fs)) (or (null value) (equal value (third (car fs)))))
+                (return-from feature-law (values nil (length peers))))
+              (setf value (third (car fs)))))
+          (let ((law (examine w (list (list p :x value) body))))
             (values (and law (null (law-exceptions law)) law) (length peers))))))))
 
 (defun conjecture-feature (d p x wanted)
@@ -364,15 +367,19 @@
 (defun missing-feature (d p x &optional wanted)
   (or (feature-note d p x wanted)
       (unless (recall d (list p x :v))
-        (or (loop for link in (recall d (list "is" x :type))
+        (or (loop for link in (recall d (list "is" x :type)) for kind = (third link)
                   when (feature-premise-p d link) do
-                    (let ((fs (distinct-values (recall d (list p (third link) (or wanted :v))))))
+                    ;; A parent article may describe this exact variety.
+                    (when (uiop:string-suffix-p x (concatenate 'string " " kind))
+                      (let ((note (feature-note d p x wanted kind)))
+                        (when note (return note))))
+                    (let ((fs (distinct-values (recall d (list p kind (or wanted :v))))))
                       (when (and fs (every (lambda (f) (and (eq :yes (reading d f))
                                                          (eq :unknown (reading d (list p x (third f)))))) fs))
                         (setf (dialog-support d) (cons link fs))
                         (return (proof-sentences d (dialog-support d))))))
-            (conjecture-feature d p x wanted)
-            (feature-examples d p x wanted)))
+            (feature-examples d p x wanted)
+            (conjecture-feature d p x wanted)))
       "I don't know."))
 
 (defun check-fact (d fact)

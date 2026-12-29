@@ -1,0 +1,6 @@
+.goofai/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+enwiki-*.bz2*
+enwiki-shards.sha1*

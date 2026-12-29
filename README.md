@@ -216,6 +216,11 @@ Nara and Bela support the conjecture that Ciro is flecked. Once Dora
 joins the same class, the observed finishes disagree and the system
 withdraws that conjecture. Explicit negative evidence can also block it.
 The search skips groups larger than 24 and requires two distinct witnesses.
+For a feature conjecture, every other known member of the group must
+have a recorded value and those values must agree. An unanswered case
+leaves the question open. Chat prefers specific descriptions over a
+conjecture. Try “What does chocolate taste like?” and then “Why?” to
+see how it keeps descriptions of different varieties separate.
 A conjecture never becomes a premise for another guess.
 
 With an archive, the same question forms use property ranges and
