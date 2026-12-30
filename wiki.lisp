@@ -97,6 +97,64 @@
                             #\Newline)
                 ""))))
 
+;; Some English leads lose the dash between two dates when a template
+;; is stripped. Require two full dates in the subject's introduction.
+(defparameter *life-dates*
+  (let* ((month "(?:January|February|March|April|May|June|July|August|September|October|November|December)")
+         (day "[0-9]{1,2}")
+         (date (format nil "(?:~A *~A|~A *~A,?) *([0-9]{4})" day month month day)))
+    (ppcre:create-scanner
+     (format nil "^((?:(?! (?:is|was|are|were) ).){1,140}?\\((?:[^()]{0,100}?; *)?~A) *[–—-]? *(~A\\))" date date))))
+
+(defun map-life-years (lead xml emit)
+  (when xml
+    ;; Revision comments can contain deleted category links.
+    (let* ((start (search "<text" xml)) (end (and start (search "</text>" xml :start2 start))))
+      (when end
+        (ppcre:do-register-groups (line year kind)
+            ("(?im)^[ \\t]*\\[\\[(Category: *(?:([0-9]{1,4}(?: BC)?) (births|deaths)|Living people)) *(?:\\||\\]\\])"
+             xml nil :start start :end end)
+          (if year
+              (funcall emit (if (string-equal kind "births") "birth year" "death year")
+                       (string-upcase year) line)
+              (ppcre:register-groups-bind (stamp) ("<timestamp>([0-9-]+)T" xml)
+                (funcall emit "alive in" (subseq stamp 0 4)
+                         (format nil "~A (revision of ~A)" line stamp))))))))
+  ;; Events also have parenthesized date ranges. Require biographical
+  ;; context before reading one as a lifespan.
+  (ppcre:register-groups-bind (start birth end death) (*life-dates* lead)
+    (when (ppcre:scan "^[^.]{1,600}?(?:\\b(?:he|she|his|her|born)\\b|\\. (?:He|She|His|Her|Born)\\b)" lead)
+      (let ((line (format nil "~A – ~A" start end)))
+        (funcall emit "birth year" birth line)
+        (funcall emit "death year" death line)))))
+
+(defun map-infobox-fields (xml emit)
+  ;; Only separators at the outer template depth start fields. A link's
+  ;; display text and nested list items can both contain vertical bars.
+  (let ((start (and xml (ppcre:scan "(?i)\\{\\{\\s*infobox\\b" xml)))
+        (depth 0) from)
+    (when start
+      (ppcre:do-matches (a b "\\{\\{|\\}\\}|\\[\\[|\\]\\]|\\|" xml nil :start start)
+        (let ((ch (char xml a)))
+          (when (and from (= depth 1) (find ch "|}"))
+            (ppcre:register-groups-bind (key value)
+                ("(?is)^\\s*([a-z-]+)\\s*=\\s*(.+)$" (subseq xml from a))
+              (funcall emit (string-downcase key) (wiki-unescape value))))
+          (cond ((find ch "{[") (incf depth))
+                ((find ch "}]") (when (zerop (decf depth)) (return)))
+                ((= depth 1) (setf from b))))))))
+
+(defun map-field-links (value emit)
+  ;; A second template below the list may describe a different group.
+  (let ((items (or (ppcre:register-groups-bind (list)
+                       ("(?i)^\\{\\{(?:ubl(?:ist)?|unbulleted list|hlist|flatlist|plainlist)\\s*\\|([^{}]+)\\}\\}" value)
+                     list)
+                   (subseq value 0 (ppcre:scan "(?i)\\{\\{|<ref\\b" value)))))
+    (ppcre:do-register-groups (target alias label)
+        ("(?i)(?:^|[|*]|<br\\s*/?>|,| and )\\s*\\[\\[([^]|#:\\n]+)(?:\\|([^]\\n]+))?\\]\\](?:\\s*\\(([a-z-]+)\\))?" items)
+      (funcall emit (substitute #\Space #\_ target) (or alias target)
+               (and label (string-downcase label))))))
+
 (defun wiki-fields (emit title raw)
   ;; Preserve the link target and the printed form before removing templates.
   (ppcre:register-groups-bind (field)

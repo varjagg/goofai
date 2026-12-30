@@ -38,7 +38,8 @@
                               `(ppcre:register-groups-bind ,vars (,regex pred)
                                  ,@forms (return-from copula))))
                    (match (former country) "(?i)^(?:the )?(former )?capital(?: city)?(?: and (?:the )?(?:largest|biggest) city)? of (.+)$"
-                     (emit (if (or former (string-equal verb "was")) "former capital of" "capital of")
+                     (emit (if (or former (and (string-equal verb "was") (not *context*)))
+                               "former capital of" "capital of")
                            country neg))
                    (match (a b) "(?i)^(.+?) and ((?:the|an?) .+)$"
                      (unless neg (copula s verb nil a) (copula s verb nil b)))
@@ -51,7 +52,7 @@
                      (emit "is" kind neg))
                    (match (place) "(?i)^(?:(?:located|found|situated) )?in (.+)$"
                      (emit "in" place neg))
-                   (match (role y) "(?i)^((?:[\\w'-]+ ){1,4}?(?:of|than|to|from|by|with|for|on|in)) (.+)$"
+                   (match (role y) "(?i)^((?:[\\w'-]+ ){1,5}?(?:of|than|to|from|by|with|for|on|in)) (.+)$"
                      (cond ((and (ppcre:scan "(?i)^an? " role) (ppcre:scan " in$" role))
                             (unless neg
                               (emit "is" (subseq role 0 (- (length role) 3)))
@@ -65,14 +66,25 @@
       (macrolet ((match (vars regex &body forms)
                    `(ppcre:register-groups-bind ,vars (,regex sentence)
                       ,@forms (return-from parse-clause (values subject (nreverse facts))))))
+        (multiple-value-bind (x event) (event-clause sentence)
+          (when event
+            (start x) (emit "event" event)
+            (return-from parse-clause (values subject facts))))
         (match (role x) "(?i)^its (capital city|[a-z-]+) is (.+)$"
           (when topic (start x) (emit (concatenate 'string (role-name role) " of") topic)))
         (match (role y x) "(?i)^the (capital city|[a-z-]+) of (.+?) is (.+)$"
           (start x) (emit (concatenate 'string (role-name role) " of") y))
+        (match (x event year) "(?i)^(.+?) (was born|died) in ([0-9]{1,4})$"
+          (start x) (emit (if (string-equal event "died") "death year" "birth year") year))
         (match (x verb neg y) "(?i)^(.+?) (is|are|was|were) (not )?(.+)$"
           (copula x verb neg y))
         (match (x neg y) "(?i)^(.+?) can(not| not|'t)? (.+)$"
           (start x t) (emit "can" y neg))
+        (match (x verb) "(?i)^(.+?) (?:does|do|did) not ([a-z-]+)$"
+          (start x) (emit "does" verb t))
+        (when *context*
+          (match (x verb) "^([^ ]+(?: [A-Z][^ ]*)*) ([a-z-]+s)$"
+            (start x) (emit "does" (singular verb))))
         (match (x verb p y) "(?i)^(.+?) (does|do|did) not ([a-z-]+(?: (?:on|in|at|from|with|to|around))?) (.+)$"
           (start x (string-equal verb "do")) (emit (if (string-equal p "have") "has" p) y t))
         ;; Unsupported modalities are not positive evidence.
@@ -102,19 +114,22 @@
 
 (defun read-text (w text &key title (source title) (name #'phrase) attribute
                               (field-name (lambda (word) (axis-name (local-lexicon w) word))))
-  "Learn from a paragraph. Return extracted triples and skipped sentences."
+  "Learn from a paragraph. Return triples, skipped sentences and the evidence rows."
   (unless attribute
     (setf attribute (lambda (word &optional field noun)
                       (declare (ignore noun))
                       (select-sense (value-senses (local-lexicon w) word) field))))
-  (let ((topic (and title (funcall name title))) learned skipped)
+  (let ((topic (and title (funcall name title))) learned skipped evidence)
     (dolist (sentence (ppcre:split "(?:[.!]+(?:\\s+|$)|(?<=\\?)\\s+|[;\\n]+)" text))
-      (let* ((s (ppcre:regex-replace-all "\\([^()]*\\)" sentence ""))
+      (multiple-value-bind (clause scope) (split-qualifiers sentence)
+       (let* ((*context* scope)
+             (s (ppcre:regex-replace-all "\\([^()]*\\)" clause ""))
              (s (ppcre:regex-replace-all "\\s+" (string-trim '(#\Space #\Tab #\Return) s) " "))
              (s (ppcre:regex-replace "(?i),.*$| (?:which|that|who|but) .*$" s "")))
         (when (plusp (length s))
           (multiple-value-bind (subject facts explicit)
               (when (and (< (length s) 240) (not (find #\? sentence))
+                         (nth-value 1 (meet-contexts nil scope))
                          (not (ppcre:scan "(?i)^(?:there |if |when |what |where |why |how |do |does |is |are |can )" s)))
                 (let ((slot (possessor s topic field-name)))
                   (if slot
@@ -127,16 +142,29 @@
                 (progn
                   (setf topic subject)
                   (dolist (fact (split-description facts s attribute))
-                    (let ((ref (list source sentence)))
-                      (push (tell w fact ref) learned)
-                      (observe-wording w s fact ref explicit field-name))))
-                (push sentence skipped))))))
+                    (let ((ref (list source sentence))
+                          (valid (or scope
+                                     (when (and (ppcre:scan "(?i) (?:was|were) " s)
+                                                (not (member (first fact) '("birth year" "born in" "former capital of")
+                                                             :test #'equal)))
+                                       '(:time :unknown)))))
+                      (push (tell w fact ref valid) learned)
+                      (push (list fact valid ref) evidence)
+                      ;; Never turn a qualified frame into an unqualified fact.
+                      (cond ((or explicit (not valid))
+                             (observe-wording w s fact ref explicit field-name))
+                            ((and (equal (positive-name (first fact)) "is")
+                                  (ppcre:scan "(?i) (?:is|was) (?:not )?[a-z-]+$" s))
+                             (pushnew (list fact ref)
+                                      (gethash (third fact) (lexicon-bare (local-lexicon w)))
+                                      :test #'equal))))))
+                (push sentence skipped)))))))
     ;; Learning a value can have reclassified an earlier clause.
     (values (loop for f in (nreverse learned)
                   for (r x y) = f
-                  for p = (and (not (gethash f (sources w))) (funcall attribute y))
+                  for p = (and (not (recorded-p w f)) (funcall attribute y))
                   collect (if p (list (if (negativep r) (concatenate 'string "!" p) p) x y) f))
-            (nreverse skipped))))
+            (nreverse skipped) (nreverse evidence))))
 
 (defun read-corpus (w path)
   "Read a UTF-8 file, one paragraph per line. Blank lines are fine."

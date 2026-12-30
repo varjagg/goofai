@@ -71,11 +71,11 @@
     (add-word lex p v)
     (dolist (entry (gethash v (lexicon-bare lex)))
       (destructuring-bind ((r x y) source) entry
-        (let* ((raw (first entry)) (refs (gethash raw (sources w))))
-          (when (member source refs :test #'equal)
-            (if (cdr refs) (setf (gethash raw (sources w)) (remove source refs :test #'equal))
-                (forget w raw))
-            (tell w (list (if (negativep r) (concatenate 'string "!" p) p) x y) source)))))
+        (loop for (raw scope ref) in (assertions w (first entry))
+              when (equal ref source) do
+                (forget w raw source scope)
+                (tell w (list (if (negativep r) (concatenate 'string "!" p) p) x y)
+                      source scope))))
     (remhash v (lexicon-bare lex))))
 
 (defun name-feature (w p source)

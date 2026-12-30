@@ -114,7 +114,7 @@
    family(root,id) AS (SELECT id,id FROM axis UNION SELECT root,s.x FROM family
                          JOIN cyc_edge s ON s.y=id AND s.p='rdfs:subClassOf') ")
 
-(defmethod seed-lexicon ((cat archive) lex)
+(defmethod seed-ranges ((cat archive) lex)
   (when (archive-ontology cat)
     (flet ((ranges (query) (sql (archive-db cat) (concatenate 'string *feature-ranges* query))))
       (loop for (p id pred alias) in
@@ -132,16 +132,61 @@
           do (let ((form (second (assoc p (gethash id (lexicon-ids lex)) :test #'equal))))
                ;; Keep descriptive phrases intact. Some named points have
                ;; several quite different conventional descriptions.
-               (add-word lex p word id (if (or (null form) (find #\Space word)) word form))))))
-  ;; The archive has a much smaller index of HAVE complements than prose.
-  (loop for (x v field title) in
-    (sql (archive-db cat)
-         "SELECT e.x,substr(y,1,instr(y,' ')-1),substr(y,instr(y,' ')+1),title
-            FROM edge e JOIN page USING(id) WHERE p='has' AND y LIKE '% %' AND y NOT LIKE '% % %'
-              AND y NOT LIKE '%s' LIMIT 24000")
-    when (and (feature-noun-p v) (feature-noun-p field))
-      do (push (list x v (list :wiki title (list "has" x (format nil "~A ~A" v field))))
-               (gethash (or (axis-name lex field) field) (lexicon-frames lex)))))
+               (add-word lex p word id (if (or (null form) (find #\Space word)) word form)))))))
+
+(defmethod seed-frames ((cat archive) lex)
+  ;; Use the partial index on English dumps. Bound the work on older
+  ;; unindexed English archives even if very few phrases match.
+  (let* ((db (archive-db cat))
+         (indexed (scalar db "SELECT 1 FROM sqlite_master WHERE type='index' AND name='has_frames'"))
+         (legacy (and (not indexed) (equal (catalog-label cat) "English Wikipedia"))))
+    (loop for (x v field title) in
+      (sql db (format nil
+               "SELECT e.x,substr(y,1,instr(y,' ')-1),substr(y,instr(y,' ')+1),title
+                  FROM edge e ~:[~;INDEXED BY has_frames~] JOIN page USING(id)
+                 WHERE ~:[~;e.rowid<=500000 AND ~]p='has' AND y LIKE '% %' AND y NOT LIKE '% % %'
+                   AND y NOT LIKE '%s' LIMIT 24000" indexed legacy))
+      when (and (feature-noun-p v) (feature-noun-p field))
+        do (seed-frame cat lex title x v field))))
+
+;; A cold read of the English definitions takes thousands of disk seeks.
+;; Save only the shared vocabulary, never the user's dialogue or guesses.
+(defun vocabulary-tables (lex)
+  (list (lexicon-names lex) (lexicon-words lex) (lexicon-ids lex)
+        (lexicon-evidence lex) (lexicon-frames lex) (lexicon-references lex)))
+
+(defun vocabulary-version (cat)
+  (list (mapcar #'file-write-date (directory (asdf:system-relative-pathname :goofai "*.lisp")))
+        (loop for leaf in (editions cat) for file = (truename (catalog-file leaf))
+              collect (list (namestring file) (file-write-date file)
+                            (multiple-value-list (catalog-count leaf)) (ontology-count leaf)))))
+
+(defmethod learn-lexicon :around ((cat overlay))
+  (unless (every #'archive-p (editions cat)) (return-from learn-lexicon (call-next-method)))
+  (let ((path (asdf:system-relative-pathname :goofai ".goofai/vocabulary.sexp"))
+        (version (vocabulary-version cat)))
+    (or (ignore-errors
+          (with-open-file (in path :external-format :utf-8)
+            (with-standard-io-syntax
+              (let ((*read-eval* nil) (lex (make-lexicon)))
+                (when (equal version (read in))
+                  (dolist (table (vocabulary-tables lex) lex)
+                    (loop repeat (read in) for (key . values) = (read in)
+                          do (setf (gethash key table) values))))))))
+        (let ((lex (call-next-method)))
+          ;; A read-only checkout can always use the in-memory result.
+          (ignore-errors
+            (ensure-directories-exist path)
+            (uiop:with-temporary-file (:stream out :pathname temp :external-format :utf-8
+                                       :directory (uiop:pathname-directory-pathname path))
+              (with-standard-io-syntax
+                (print version out)
+                (dolist (table (vocabulary-tables lex))
+                  (print (hash-table-count table) out)
+                  (maphash (lambda (k v) (print (cons k v) out)) table)))
+              (finish-output out)
+              (uiop:rename-file-overwriting-target temp path)))
+          lex))))
 
 (defmethod ontology-rows ((cat archive) pattern limit &optional predicate)
   (destructuring-bind (p x y) pattern
@@ -169,6 +214,6 @@
     (let* ((db (archive-db cat))
            (id (or (first (ontology-term cat key))
                    (scalar db "SELECT min(id) FROM cyc_name WHERE key=? AND origin IN ('id','label','cyc')
-                              HAVING count(DISTINCT id)=1" key))))
+                              GROUP BY key HAVING count(DISTINCT id)=1" key))))
       (when id
         (values-list (first (sql db "SELECT comment,id,label,kind FROM cyc_term WHERE id=?" id)))))))

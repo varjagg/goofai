@@ -15,9 +15,7 @@
 (defun speculate (w rounds subject)
   ;; Synchronous rounds make the justifications a DAG. Derivations never
   ;; enter the observation store and cannot be mined on the next pass.
-  (let ((sandbox (if (= rounds 1) w (make-world :functions (functions w)))))
-    (unless (eq w sandbox)
-      (maphash (lambda (f source) (declare (ignore source)) (tell sandbox f)) (sources w)))
+  (let ((sandbox (if (= rounds 1) w (copy-evidence w))))
     (loop for i from 1 to rounds do
       (let ((fresh (table)))
         (dolist (law (laws w))
@@ -29,7 +27,7 @@
         (when (zerop (hash-table-count fresh)) (return))
         (maphash (lambda (fact proofs)
                    (setf (gethash fact (predictions w)) proofs)
-                   (when (< i rounds) (tell sandbox fact)))
+                   (when (< i rounds) (tell sandbox fact :prediction *context*)))
                  fresh)))))
 
 (defun discover (w &key (depth 2) (width 32) (guards 2) (rounds 1) (constants t) subject)
@@ -37,7 +35,7 @@
   (check-type depth (integer 1 5))
   (check-type guards (integer 0 *))
   (check-type rounds (integer 1 *))
-  (invalidate w)
+  (remhash *context* (theories w))
   (induce w (proposals w depth width constants) guards)
   (setf (concepts w) (descriptions w))
   (speculate w rounds subject)
@@ -49,7 +47,7 @@
            (pair (or (witnesses examples) (list (car examples)))))
       (list :rule (clause law)
             :because (loop for f in (ground (law-body law) env)
-                           collect (or (and (gethash f (sources w)) (cons f (gethash f (sources w))))
+                           collect (or (and (fact-sources w f) (cons f (fact-sources w f)))
                                        (list f (rationale w (car (gethash f (predictions w)))))))
             :precedents (loop for e in pair collect (ground (clause law) e))
             :origin (typecase origin
@@ -62,10 +60,11 @@
 (defun why (w fact)
   "Explain a signed observation or hypothesis. Show both sides of a dispute."
   (flet ((side (f)
-           (or (gethash f (sources w))
+           (or (fact-sources w f)
                (let ((other (alternative w (opposite f)))) (when other (list :function-value other)))
                (loop for proof in (gethash f (predictions w)) collect (rationale w proof)))))
-    (list :fact fact :observed (status w fact) :for (side fact) :against (side (opposite fact)))))
+    (list :fact fact :context *context* :observed (status w fact)
+          :for (side fact) :against (side (opposite fact)))))
 
 (defun gaps (w target)
   "Find single missing observations that would let a rule predict TARGET.
@@ -134,7 +133,7 @@ Its optional second value identifies the source. Return the inquiry log."
 (defun report (w &key (limit 10) (pattern '(:p :x :y)) (stream *standard-output*))
   (let ((qs (questions w pattern)))
     (format stream "~&~D observation~:P, ~D concept~:P, ~D rule~:P, ~D deferred, ~D refutation~:P, ~D rule famil~:@P~%"
-            (hash-table-count (sources w)) (length (concepts w)) (length (laws w))
+            (length (assertions w)) (length (concepts w)) (length (laws w))
             (length (deferred w)) (length (refutations w)) (length (schemata w)))
     (unless qs
       (loop repeat limit for law in (laws w) do (format stream "~A~%" law)))

@@ -3,8 +3,9 @@
   :depends-on ("cl-ppcre")
   :serial t
   :components ((:file "graph") (:file "discovery") (:file "inquiry")
-               (:file "lab") (:file "wiki") (:file "vocabulary") (:file "text")
-               (:file "catalog") (:file "answers") (:file "features") (:file "reason") (:file "chat")))
+               (:file "lab") (:file "wiki") (:file "vocabulary") (:file "repairs")
+               (:file "qualifiers") (:file "text") (:file "catalog") (:file "answers")
+               (:file "episodes") (:file "features") (:file "context") (:file "reason") (:file "chat")))
 
 (asdf:defsystem "goofai/archive"
   :description "Incremental Wikipedia archive on disk"

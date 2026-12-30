@@ -11,8 +11,21 @@
                         ((equal version "tmpai-1") nil)
                         (t (error "Unsupported goofai archive format ~S." version))))))
 
-(defun open-archive (file)
-  "Open an existing archive for chat, including a partially imported one."
+(defun open-archive (file &key english)
+  "Open FILE for reading. Optionally overlay an English Wikipedia archive
+on the Simple Wikipedia database. CLOSE-CATALOG closes both connections."
+  (when english
+    (let (base en result)
+      (unwind-protect
+           (progn
+             (setf base (open-archive file) en (open-archive english))
+             (unless (and (equal (catalog-label base) "Simple Wikipedia")
+                          (equal (catalog-label en) "English Wikipedia"))
+               (error "Expected Simple Wikipedia followed by English Wikipedia."))
+             (setf result (make-overlay :layers (list base en)
+                                        :label "Simple Wikipedia and English Wikipedia")))
+        (unless result (close-catalog base) (close-catalog en)))
+      (return-from open-archive result)))
   (let ((db (open-db file :read-only t)) cat)
     (unwind-protect
          (multiple-value-bind (label current) (archive-info db)
@@ -30,7 +43,8 @@
 (defmethod catalog-title ((cat archive) key)
   (scalar (archive-db cat) "SELECT title FROM page WHERE key=? ORDER BY title=? DESC,id DESC LIMIT 1" key (initial key)))
 (defmethod catalog-link ((cat archive) key)
-  (scalar (archive-db cat) "SELECT target FROM redirect WHERE key=?" key))
+  (let ((target (scalar (archive-db cat) "SELECT target FROM redirect WHERE key=?" key)))
+    (when target (string-trim " " (substitute #\Space #\_ target)))))
 (defmethod meanings ((cat archive) key)
   (when (archive-current cat)
     (mapcar #'first (sql (archive-db cat) "SELECT target FROM sense WHERE term=? ORDER BY rowid" key))))
@@ -76,9 +90,14 @@
     (values (if (plusp (length body)) (format nil "~A~%~A" lead body) lead) title)))
 
 (defmethod catalog-quote ((cat archive) title fact)
-  (apply #'scalar (archive-db cat)
-         "SELECT quote FROM edge INDEXED BY outgoing JOIN page USING(id) WHERE title=? AND p=? AND x=? AND y=? LIMIT 1"
-         title fact))
+  ;; A title can recur across dump parts. Use the lead of the actual witness.
+  (destructuring-bind (&optional quote lead)
+      (first (apply #'sql (archive-db cat)
+                    "SELECT quote,CASE WHEN quote IS NULL THEN lead END
+                       FROM edge INDEXED BY outgoing JOIN page USING(id) JOIN prose USING(id)
+                      WHERE title=? AND p=? AND x=? AND y=? ORDER BY page.id DESC LIMIT 1"
+                    title fact))
+    (or quote (and lead (lead-quote cat title fact lead)))))
 
 (defmethod catalog-rows ((cat archive) pattern &key (limit 64) kind)
   ;; Construct only the shape of the query here. Every value is bound.
@@ -97,6 +116,10 @@
         (loop for (p x y title) in (apply #'sql (archive-db cat) query (append args (list limit)))
               collect (cons (list p x y) title))))))
 
+(defmethod title-prefix-p ((cat archive) prefix)
+  (let ((key (scalar (archive-db cat) "SELECT key FROM page WHERE key>=? ORDER BY key LIMIT 1" prefix)))
+    (and key (uiop:string-prefix-p prefix key))))
+
 (defmethod catalog-alternatives ((cat archive) topic)
   (mapcar #'car (sql (archive-db cat) "SELECT title FROM page WHERE key>=? AND key<? LIMIT 5"
                      (concatenate 'string topic " (") (concatenate 'string topic " )"))))
@@ -112,7 +135,8 @@
     (dolist (ddl '("CREATE TABLE info(version TEXT,label TEXT)"
                    "CREATE TABLE source(file TEXT PRIMARY KEY,bytes INTEGER,stamp INTEGER,
                                         pages INTEGER,articles INTEGER,done INTEGER)"
-                   "CREATE TABLE page(id INTEGER PRIMARY KEY,key TEXT,title TEXT UNIQUE)"
+                   "CREATE TABLE page(id INTEGER PRIMARY KEY,key TEXT,title TEXT)"
+                   "CREATE INDEX page_title ON page(title)"
                    "CREATE INDEX by_title ON page(key)"
                    "CREATE TABLE prose(id INTEGER PRIMARY KEY,lead TEXT,body TEXT)"
                    "CREATE TABLE redirect(key TEXT PRIMARY KEY,target TEXT) WITHOUT ROWID"
@@ -124,6 +148,7 @@
                    "CREATE INDEX raw_lookup ON wiki_page(title COLLATE NOCASE)"
                    "CREATE TABLE edge(id INTEGER,p TEXT,x TEXT,y TEXT,quote TEXT)"
                    "CREATE INDEX outgoing ON edge(x,p)"
+                   "CREATE INDEX has_frames ON edge(id) WHERE p='has'"
                    "CREATE INDEX incoming ON edge(y,p)"))
       (sql db ddl))
     (sql db "INSERT INTO info VALUES('goofai-2',?)" label)
@@ -234,3 +259,38 @@ ONTOLOGY selects a readable OpenCyc export. :AUTO looks for it for Simple Wikipe
                     (when ontology (prepare-foundation db (truename ontology)))))
         ;; Closing an interrupted writer rolls back only its open batch.
         (close-db db)))))
+
+(defun merge-part (db file)
+  ;; One completed XML shard per worker database. Publish all its tables
+  ;; and the matching source checkpoint in one transaction.
+  (sql db "ATTACH DATABASE ? AS part" (namestring (truename file)))
+  (unless (and (scalar db "SELECT 1 FROM part.info WHERE version='goofai-2' AND label='English Wikipedia'")
+               (equal "1" (scalar db "SELECT count(*) FROM part.source"))
+               (scalar db "SELECT 1 FROM part.source WHERE done=1"))
+    (error "~A must contain one complete English Wikipedia part." file))
+  (sql db "BEGIN IMMEDIATE")
+  (cond ((scalar db "SELECT 1 FROM main.source JOIN part.source USING(file,bytes,stamp,pages,articles,done)"))
+        ((scalar db "SELECT 1 FROM main.source JOIN part.source USING(file)")
+         (error "A different or partial copy of ~A is already present." file))
+        (t
+         (let ((offset (parse-integer (scalar db "SELECT coalesce(max(id),0) FROM main.page"))))
+           (sql db "INSERT INTO main.page SELECT id+?,key,title FROM part.page" offset)
+           (sql db "INSERT INTO main.prose SELECT id+?,lead,body FROM part.prose" offset)
+           (sql db "INSERT INTO main.edge SELECT id+?,p,x,y,quote FROM part.edge" offset))
+         (sql db "INSERT OR REPLACE INTO main.redirect SELECT * FROM part.redirect")
+         (sql db "INSERT INTO main.sense SELECT * FROM part.sense")
+         (sql db "INSERT INTO main.source SELECT * FROM part.source")))
+  (sql db "COMMIT")
+  (sql db "DETACH DATABASE part"))
+
+(defun merge-archives (database parts)
+  (ensure-directories-exist database)
+  (let ((db (open-db database)))
+    (unwind-protect
+         (progn
+           (prepare-archive db "English Wikipedia")
+           (sql db "PRAGMA cache_size=-1048576")
+           (dolist (file parts)
+             (merge-part db file)
+             (format t "~&Merged ~A.~%" file)))
+      (close-db db))))

@@ -10,7 +10,7 @@
 
 (defun ontology-fact-p (d f)
   (some (lambda (s) (and (consp s) (eq (car s) :cyc)))
-        (gethash f (sources (dialog-world d)))))
+        (fact-sources (dialog-world d) f)))
 
 (defun type-link-p (d fact)
   ;; English “is” can name an individual value (soft) or classify a
@@ -56,6 +56,23 @@
     (when (and term (not (member (reading d (list "is" x term)) '(:no :both))))
       (let ((alias (and (equal "sense" (first link)) (redirect d term))))
         (cons (list term link) (when alias (list (list (third alias) alias link))))))))
+
+(defun support-path (d path)
+  ;; Name links are derived on demand. Attribute only those used in the
+  ;; answer, keeping speculative matches out of the conversation.
+  (let ((cat (dialog-catalog d)) (w (dialog-world d)))
+    (loop for f in path for (p word term) = f do
+      (cond ((equal p "sense")
+             (dolist (leaf (editions cat))
+               (when (member term (meanings leaf word) :test #'string-equal)
+                 (tell w f (wiki-source leaf (initial word))))))
+            ((member p '("alias" "redirect") :test #'equal)
+             (multiple-value-bind (link leaf) (redirect d word)
+               (when (equal link f)
+                 (tell w f (wiki-source leaf (if (equal p "alias")
+                                                (catalog-title leaf term)
+                                                (initial word))))))))))
+  (setf (dialog-support d) path))
 
 (defun follow-links (d z place members follow)
   ;; Prefer explicit types over interpreting a name through its role.
@@ -185,11 +202,10 @@
 (defun goal-theory (d target)
   "Induce rules whose conclusions could unify with TARGET or its opposite."
   (destructuring-bind (p x y) target
-    (let* ((source (dialog-world d)) (w (make-world :functions (functions source)))
+    (let* ((w (copy-evidence (dialog-world d)))
            (probe (make-dialogue :world w :catalog (dialog-catalog d)))
            (candidates (table)) (anchors (table)) bodies)
       ;; Isolate exploratory retrieval from conversation and from earlier guesses.
-      (maphash (lambda (f sources) (tell w f (first sources))) (sources source))
       (when (dialog-catalog d)
         (dolist (edge (recall probe (list :p x :v) 24))
           (recall probe (list :p (third edge) :v) 20)))
@@ -277,24 +293,31 @@
                     (if (negativep p) "No" "Yes") (describe-relation d (list "is" x y))
                     (when other (initial x)) other)))))))
 
-(defun source-specific-alias (d path)
+(defun source-specific-alias (d path answer)
   ;; A Wikipedia definition can use two names interchangeably where
   ;; the ontology distinguishes different concepts.
   (let* ((alias (assoc "alias" path :test #'equal)) (cat (dialog-catalog d))
          (a (and alias (ontology-term cat (second alias))))
          (b (and a (ontology-term cat (third alias)))))
     (when (and b (not (equal a b)))
-      (format nil "OpenCyc distinguishes “~A” (~A) from “~A” (~A)."
-              (second alias) (first a) (third alias) (first b)))))
+      (let ((label (loop for ref in (fact-sources (dialog-world d) alias)
+                         when (and (consp ref) (eq :wiki (car ref))) return (fourth ref))))
+        (format nil "~A, in ~A’s terminology. OpenCyc distinguishes “~A” (~A) from “~A” (~A)."
+                answer (or label "Wikipedia") (second alias) (first a) (third alias) (first b))))))
 
 (defun inferred-reply (d fact result path)
   (let* ((answer (if (equal result fact) "Yes" "No"))
-         (usage (source-specific-alias d path))
+         (scope (proof-context (dialog-world d) path))
+         (usage (source-specific-alias d path answer))
          (sense (assoc "sense" path :test #'equal))
          (word (second sense)) (term (third sense)))
     (destructuring-bind (p x y) result
-      (cond (usage
-             (format nil "~A, in ~A’s terminology. ~A" answer (source-label d) usage))
+      (cond (scope
+             (setf (dialog-explanation d)
+                   (format nil "These premises hold together ~A. ~A" (context-phrase scope)
+                           (proof-sentences d path)))
+             (format nil "~A. ~A" answer (scoped-sentence d result *context*)))
+            (usage)
             ((and (null sense) (every (lambda (f) (ontology-fact-p d f)) path))
              (format nil "~A. OpenCyc implies that ~A." answer (embedded d result)))
             ((null sense) (format nil "~A. I infer that ~A." answer (embedded d result)))
@@ -319,9 +342,10 @@
   (and (eq :yes (reading d f))
        (or (not (equal (car f) "is"))
            (and (type-link-p d f)
-                (loop for ref in (gethash f (sources (dialog-world d)))
+                (loop for ref in (fact-sources (dialog-world d) f)
                       thereis (or (atom ref) (not (eq (car ref) :wiki))
-                                  (class-report-p (dialog-catalog d) (second ref) f)))))))
+                                  (class-report-p (source-edition (dialog-catalog d) ref)
+                                                  (second ref) f)))))))
 
 (defun feature-law (d p premise budget)
   ;; Ask which observed value survives *all* the known comparable cases.
@@ -382,34 +406,135 @@
             (conjecture-feature d p x wanted)))
       "I don't know."))
 
-(defun check-fact (d fact)
-  (let* ((opp (opposite fact))
+(defun life-state (fact)
+  ;; Only an explicit assertion or a dated witness establishes a state.
+  ;; Inheriting the class "living thing" would silently discard the time.
+  (destructuring-bind (p x y) fact
+    (declare (ignore x))
+    (when (member p '("is" "!is") :test #'equal)
+      (cond ((member y '("alive" "living" "living thing" "living organism" "living person") :test #'equal)
+             (if (negativep p) :dead :alive))
+            ((member y '("dead" "deceased" "dead organism" "dead person" "deceased person") :test #'equal)
+             (if (negativep p) :alive :dead))))))
+
+(defun life-events (d subject)
+  ;; Cache observations under the article's own name. Keep evidence taught
+  ;; in this session under either spelling.
+  (let ((w (dialog-world d)) key)
+    (dolist (cat (editions (dialog-catalog d)))
+      (multiple-value-bind (lead title id) (edition-article d cat (or key subject))
+        (when (and lead (or (not key) (equal key id)))
+          (setf key id)
+          (map-life-years lead (page-xml cat title)
+            (lambda (p year line)
+              (tell w (list p key year) (description-source cat title line)))))))
+    (setf (dialog-topic d) (or key subject))
+    (recall d (list "is" (dialog-topic d) "deceased"))
+    (loop for name in (remove-duplicates (list subject (dialog-topic d)) :test #'equal)
+          append (facts w (list :p name :y)))))
+
+(defun life-answer (d x state time)
+  ;; The date comparison is shared with any bounded state. The language
+  ;; here supplies the event roles and the meaning of before and after.
+  (let* ((rows (life-events d x))
+         (name (named d (dialog-topic d)))
+         (dated (and (dated-p) (not (eq (getf *context* :time) :now))))
+         (query (if dated *context* (at-year (nth-value 5 (get-decoded-time)))))
+         (events (loop for f in rows
+                       when (and (member (car f) '("birth year" "death year" "alive in") :test #'equal)
+                                 (calendar-year (third f))) collect f))
+         (report (assoc "alive in" events :test #'equal))
+         (claims (loop for f in rows
+                       when (and (life-state f)
+                                 (member (third f) '("alive" "dead" "deceased" "living") :test #'equal)
+                                 (or (not dated)
+                                     (some (lambda (row) (covers-context-p (first row) query))
+                                           (gethash f (scopes (dialog-world d))))))
+                         collect f))
+         (alive (find :alive claims :key #'life-state))
+         (dead (find :dead claims :key #'life-state)))
+    (labels ((decision (result evidence)
+               (let ((answer (answer-facts d evidence)))
+                 (if (eq state :status) answer
+                     (format nil "~A. ~A" (if (eq state result) "Yes" "No") answer)))))
+      (multiple-value-bind (phase proof)
+          (bounded-state events query "birth year" "death year" (when dated "alive in"))
+        (cond
+          ((or (eq phase :conflict) (and alive (or dead (eq phase :after)))
+               (and dead (eq phase :during))
+               (and report (assoc "death year" events :test #'equal)
+                    (>= (calendar-year (third report))
+                        (calendar-year (third (assoc "death year" events :test #'equal))))))
+           (setf (dialog-support d) (append events claims))
+           "I found conflicting evidence. I can't establish a lifespan.")
+          ((eq state :birth-year)
+           (let ((f (assoc "birth year" events :test #'equal))) (when f (answer-facts d (list f)))))
+          ((eq state :death-year)
+           (let ((f (assoc "death year" events :test #'equal)))
+             (if f (answer-facts d (list f)) (format nil "I don't know when ~A died." name))))
+          ((and (not dated) (eq time :ever) (eq state :alive) (or events claims))
+           (decision :alive (append events claims)))
+          ((eq phase :before) (format nil "No. ~A" (answer-facts d proof)))
+          ((eq phase :after) (decision :dead proof))
+          ((eq phase :boundary) (format nil "The answer depends on the date. ~A" (answer-facts d proof)))
+          ((eq phase :during) (decision :alive proof))
+          (dead (decision :dead (list dead)))
+          (alive (decision :alive (list alive)))
+          ((and report (not dated))
+           (format nil "I can't confirm the current status. ~A" (answer-facts d (list report))))
+          ((and (not events) (not dated)
+                (or (gethash x (dialog-generics d))
+                    (equal "1" (fourth (ontology-term (dialog-catalog d) x)))))
+           nil)
+          (t (setf (dialog-support d) events)
+             (format nil "I don't have enough dated evidence about ~A." name)))))))
+
+(defun check-fact (d fact &optional time)
+  (let* ((state (life-state fact))
+         (reply (when state (life-answer d (second fact) state (or time :now))))
+         (fact (if (and state (member (third fact) '("alive" "living") :test #'equal))
+                   (list (first fact) (second fact) "living thing") fact))
+         (opp (opposite fact))
          (target (if (negativep (first fact)) opp fact)))
+    (when reply (return-from check-fact reply))
     (setf (dialog-topic d) (second fact))
+    (when (and (dated-p) (uiop:string-suffix-p (first target) " of"))
+      (read-episodes d (second fact)))
     (case (reading d fact)
       ((:yes :no)
-       (let* ((yes (eq :yes (status (dialog-world d) fact))) (f (if yes fact opp)))
-         (format nil "~A~:[~;, according to OpenCyc~]. ~A" (if yes "Yes" "No")
-                 (ontology-fact-p d f) (answer-facts d (list f)))))
-      (:both (format nil "My sources disagree. ~A" (answer-facts d (list fact opp))))
+       (let* ((w (dialog-world d)) (yes (witness-for w fact)) (f (or yes (witness-for w opp))))
+         (or (exception-answer d f)
+             (let ((individual (some (lambda (ref) (and (consp ref) (eq (car ref) :cyc)
+                                                         (equal (third ref) "rdf:type")))
+                                     (fact-sources w f))))
+               (format nil "~A~:[~;, according to OpenCyc~]. ~A~:[~; This classification is undated.~]"
+                       (if yes "Yes" "No") (ontology-fact-p d f) (answer-facts d (list f)) individual)))))
+      (:both (let ((w (dialog-world d)))
+               (format nil "My sources disagree. ~A"
+                       (answer-facts d (list (witness-for w fact) (witness-for w opp))))))
       (:unknown
        (let ((reply (if (feature-p d (first target))
-                        (apply #'missing-feature d target)
+                        (or (change-answer d fact) (qualified-answer d fact)
+                            (unless (dated-p) (apply #'missing-feature d target)))
                         (shared-name-reply d fact))))
          (when reply (return-from check-fact reply)))
        (multiple-value-bind (result path nodes) (infer-path d target)
          (when result
-           (setf (dialog-support d) path)
+           (support-path d path)
            (when (eq result :conflict)
              (return-from check-fact "I found conflicting evidence in the related classes."))
            (setf (dialog-explanation d) (format nil "I followed this chain. ~A" (proof-sentences d path)))
            (return-from check-fact (inferred-reply d fact result path)))
+         (let ((contextual (or (change-answer d fact) (qualified-answer d fact))))
+           (when contextual (return-from check-fact contextual)))
+         (when (dated-p)
+           (return-from check-fact "I don't have evidence covering that time."))
          (multiple-value-bind (guess premises cases missing) (conjecture d target nodes)
            (cond ((eq guess :conflict) "I have conflicting conjectures and no direct answer.")
                  (guess
                   (when missing (setf (gethash (third missing) (dialog-generics d)) t))
-                  (setf (dialog-support d) (append premises cases)
-                        (dialog-explanation d)
+                  (support-path d (append premises cases))
+                  (setf (dialog-explanation d)
                         (format nil "I found this pattern in other cases. ~A~%~@[I conjectured that ~A. ~]~A"
                                 (sentences d cases) (when missing (embedded d missing)) (sentences d premises)))
                   (format nil "My conjecture is that ~A. ~A" (embedded d guess)

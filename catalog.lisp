@@ -5,6 +5,30 @@
 (defstruct catalog file (label "Simple Wikipedia") (titles (table)) (out (table)) (in (table))
   (redirects (table)) (senses (table)) lexicon)
 
+;; Keep the editions independent. Page IDs, redirects and quotations are local
+;; to one edition. Only ground facts share an identity in the dialogue graph.
+(defstruct (overlay (:include catalog)) layers)
+
+(defun editions (cat)
+  (cond ((overlay-p cat) (overlay-layers cat)) (cat (list cat))))
+
+(defun source-edition (cat source)
+  (let ((layers (editions cat)))
+    (if (fourth source)
+        (find (fourth source) layers :key #'catalog-label :test #'equal)
+        (first layers))))
+
+(defun wiki-source (leaf title &optional original-fact)
+  (list :wiki title original-fact (catalog-label leaf)))
+
+(defun description-source (leaf title line &rest flags)
+  (list* :description title line (catalog-label leaf) flags))
+
+(defun interleave (groups)
+  (loop while (some #'identity groups)
+        append (loop for group in groups when group collect (car group))
+        do (setf groups (mapcar #'cdr groups))))
+
 (defun wiki-label (path)
   (if (uiop:string-prefix-p "simplewiki" (string-downcase (file-namestring path)))
       "Simple Wikipedia" "English Wikipedia"))
@@ -66,6 +90,9 @@
 (defun simplewiki-archive ()
   (asdf:system-relative-pathname :goofai ".goofai/simplewiki.sqlite"))
 
+(defun english-archive ()
+  (probe-file (merge-pathnames "datasets/enwiki/enwiki.sqlite" (user-homedir-pathname))))
+
 (defun default-database (input limit)
   (when (and (null limit) (member (pathname-type input) '("xml" "bz2") :test #'string-equal))
     (cond ((equal (pathname input) (simplewiki-dump)) (simplewiki-archive))
@@ -73,14 +100,16 @@
           ((uiop:string-prefix-p "enwiki" (file-namestring input)) (make-pathname :type "sqlite" :defaults input)))))
 
 (defun open-catalog (&key (input (simplewiki-dump)) limit (database (default-database input limit))
-                          (ontology :auto))
+                          (ontology :auto) (english (and (equal database (simplewiki-archive))
+                                                         (english-archive))))
   "Use SQLite for full Wikipedia dumps. :ONTOLOGY selects a readable OpenCyc file
-for indexing. :AUTO checks ~/datasets for Simple Wikipedia. :DATABASE NIL reads only leads."
+for indexing. The default catalog also reads ~/datasets/enwiki/enwiki.sqlite
+when present. :ENGLISH NIL disables that overlay. :DATABASE NIL reads only leads."
   (when database
     (unless (fboundp 'index-archive) (asdf:load-system "goofai/archive"))
     (unless (and (equal database (simplewiki-archive)) (probe-file database) (not (probe-file input)))
       (uiop:symbol-call :goofai :index-archive database input :limit limit :ontology ontology))
-    (return-from open-catalog (uiop:symbol-call :goofai :open-archive database)))
+    (return-from open-catalog (uiop:symbol-call :goofai :open-archive database :english english)))
   (let* ((leads (lead-file input limit))
          (cat (make-catalog :file leads :label (wiki-label input))))
     (with-open-file (in (index-file input limit leads) :external-format :utf-8)
@@ -142,3 +171,50 @@ for indexing. :AUTO checks ~/datasets for Simple Wikipedia. :DATABASE NIL reads 
     (when cat
       (cond ((stringp x) (gethash x (catalog-out cat)))
             ((stringp y) (gethash y (catalog-in cat)))))))
+
+(defmethod close-catalog ((cat overlay))
+  (mapc #'close-catalog (editions cat)))
+
+(defmethod catalog-count ((cat overlay))
+  (let ((articles 0) (pages 0))
+    (dolist (leaf (editions cat) (values articles pages))
+      (multiple-value-bind (n m) (catalog-count leaf)
+        (incf articles n) (incf pages m)))))
+
+;; OpenCyc belongs to the base archive, with its mappings and term cache.
+(defmethod ontology-count ((cat overlay)) (ontology-count (first (editions cat))))
+(defmethod ontology-term ((cat overlay) name) (ontology-term (first (editions cat)) name))
+(defmethod ontology-rows ((cat overlay) pattern limit &optional relation)
+  (ontology-rows (first (editions cat)) pattern limit relation))
+(defmethod ontology-description ((cat overlay) name)
+  (ontology-description (first (editions cat)) name))
+
+(defmethod catalog-title ((cat overlay) key)
+  (loop for leaf in (editions cat) thereis (catalog-title leaf key)))
+(defmethod catalog-link ((cat overlay) key)
+  (loop for leaf in (editions cat) thereis (catalog-link leaf key)))
+(defmethod page-xml ((cat overlay) title)
+  (loop for leaf in (editions cat) thereis (page-xml leaf title)))
+(defmethod article ((cat overlay) topic &optional full)
+  (dolist (leaf (editions cat))
+    (multiple-value-bind (text title) (article leaf topic full)
+      (when text (return (values text title leaf))))))
+
+(defun edition-items (cat reader &rest args)
+  (remove-duplicates (interleave (loop for leaf in (editions cat) collect (apply reader leaf args)))
+                     :test #'equal :from-end t))
+
+(defmethod meanings ((cat overlay) key) (edition-items cat #'meanings key))
+(defmethod known-types ((cat overlay)) (edition-items cat #'known-types))
+(defmethod catalog-alternatives ((cat overlay) key)
+  (edition-items cat #'catalog-alternatives key))
+
+(defmethod catalog-rows ((cat overlay) pattern &key (limit 64) kind)
+  (loop for row in (edition-items cat #'catalog-rows pattern :limit limit :kind kind)
+        repeat limit collect row))
+
+(defun wiki-rows (cat pattern &key (limit 64) kind)
+  (interleave
+   (loop for leaf in (editions cat)
+         collect (loop for (fact . title) in (catalog-rows leaf pattern :limit limit :kind kind)
+                       collect (cons fact (wiki-source leaf title))))))

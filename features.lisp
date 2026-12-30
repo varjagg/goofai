@@ -2,11 +2,18 @@
 
 ;; Shared, read-only lexical evidence from the catalog. User statements
 ;; always extend the notebook's own vocabulary, never another dialogue's.
-(defmethod seed-lexicon ((cat catalog) lex)
+(defmethod seed-ranges ((cat catalog) lex) (declare (ignore lex)) nil)
+
+(defun seed-frame (cat lex title x v field)
+  (let ((fact (list "has" x (format nil "~A ~A" v field))))
+    (push (list x v (wiki-source cat title fact))
+          (gethash (or (axis-name lex field) field) (lexicon-frames lex)))))
+
+(defmethod seed-frames ((cat catalog) lex)
   (loop for rows being the hash-values of (catalog-out cat) do
     (loop for ((p x y) . title) in rows when (equal p "has") do
       (ppcre:register-groups-bind (v field) ("^([a-z-]+) ([a-z-]+)$" y)
-        (push (list x v (list :wiki title (list p x y))) (gethash field (lexicon-frames lex)))))))
+        (seed-frame cat lex title x v field)))))
 
 (defun related-adjective (field text)
   ;; A productive suffix proposes spellings. Require an independent use
@@ -19,7 +26,7 @@
                        (ppcre:scan (format nil "(?i)\\b~A\\b" word) text))
               (return word)))))
 
-(defun definition-values (lex field title text)
+(defun definition-values (cat lex field title text)
   (let* ((p (or (axis-name lex field) field)) (frames (gethash p (lexicon-frames lex))))
     ;; Confirm grammatical slots against the definition itself.
     (unless (axis-name lex p)
@@ -33,7 +40,7 @@
     (loop for line in (article-sentences text) repeat 6
           for s = (string-downcase line) do
       (dolist (word (scale-words s))
-        (add-axis lex p (list :description title line))
+        (add-axis lex p (description-source cat title line))
         (add-word lex p word))
       (ppcre:register-groups-bind (name items)
           ("\\b([a-z-]+),? (?:can be described as|such as|include|including) (.+)" s)
@@ -43,7 +50,7 @@
           (when (and (cdr words)
                      (or (equal (or (axis-name lex (singular name)) (singular name)) p)
                          (cdr (intersection words (mapcar #'second frames) :test #'equal))))
-            (add-axis lex p (list :description title line))
+            (add-axis lex p (description-source cat title line))
             (dolist (word words) (unless (value-senses lex word) (add-word lex p word)))))))))
 
 (defun value-definitions (cat lex p)
@@ -67,33 +74,43 @@
               (dolist (item (ppcre:split ", (?:and )?| and " things))
                 (let ((x (phrase item)))
                   (when (and (not (equal x word)) (feature-noun-p x))
-                    (push (list (list p x word) :description title line)
+                    (push (cons (list p x word) (description-source cat title line))
                           (gethash x (lexicon-references lex))))))))
           (ppcre:register-groups-bind (x v) ("^([a-z-]+) (?:looks|appears) ([a-z-]+)\\b" s)
             (when (equal v word)
-              (push (list (list p x word) :description title line :appearance)
+              (push (cons (list p x word) (description-source cat title line :appearance))
                     (gethash x (lexicon-references lex))))))))))
 
-(defun learn-lexicon (cat)
-  (let ((lex (make-lexicon)))
-    (seed-lexicon cat lex)
+(defun several-subjects-p (rows &optional (key #'first))
+  ;; The two editions may describe the very same example.
+  (loop with subject = (funcall key (first rows))
+        for row in (rest rows) thereis (not (equal subject (funcall key row)))))
+
+(defmethod learn-lexicon ((cat catalog))
+  (let ((lex (make-lexicon)) (leaves (editions cat)))
+    ;; Install ontology names before resolving fields from either edition.
+    (dolist (leaf leaves) (seed-ranges leaf lex))
+    (dolist (leaf leaves) (seed-frames leaf lex))
     (dolist (kind *property-kinds*)
-      (loop for ((r x y) . title) in (catalog-rows cat (list "is" :x kind) :limit 128)
+      (loop for (fact . ref) in (wiki-rows cat (list "is" :x kind) :limit 128)
+            for (r x y) = fact
             when (and (equal r "is") (equal y kind) (feature-noun-p x)
-                      (equal (string-downcase title) x)
+                      (equal (string-downcase (second ref)) x)
                       (or (null (axis-name lex x)) (equal x (axis-name lex x)))
-                      (or (cdr (gethash x (lexicon-frames lex)))
+                      (or (several-subjects-p (gethash x (lexicon-frames lex)))
                           (and (not (equal kind "feature"))
-                               (cdr (catalog-rows cat (list "is" :v x) :limit 2)))))
-              do (add-axis lex x (list :wiki title (list r x y)))))
+                               (several-subjects-p (wiki-rows cat (list "is" :v x) :limit 2) #'cadar))))
+              do (add-axis lex x (wiki-source (source-edition cat ref) (second ref) fact))))
     (loop for name in (union (keys (lexicon-names lex))
                              (loop for field being the hash-keys of (lexicon-frames lex)
-                                   using (hash-value frames) when (cdr frames) collect field)
+                                   using (hash-value frames) when (several-subjects-p frames) collect field)
                              :test #'equal) do
-      (multiple-value-bind (text title) (article cat name :prose)
-        (when text (definition-values lex name title (subseq text 0 (min 1600 (length text)))))))
+      (dolist (leaf leaves)
+        (multiple-value-bind (text title) (article leaf name :prose)
+          (when text (definition-values leaf lex name title (subseq text 0 (min 1600 (length text))))))))
     (loop for p in (keys (lexicon-evidence lex))
-          unless (eq :frames (caar (gethash p (lexicon-evidence lex)))) do (value-definitions cat lex p))
+          unless (eq :frames (caar (gethash p (lexicon-evidence lex)))) do
+            (dolist (leaf leaves) (value-definitions leaf lex p)))
     lex))
 
 (defun dictionary (d)
@@ -297,19 +314,25 @@
          (q (list "is" x :kind))
          (types (loop for ((p key y)) in (catalog-rows cat q :limit 32)
                       when (and (equal p "is") (equal key x)) collect y))
-         rows notes varieties)
-    (multiple-value-bind (text title) (feature-article cat x)
-      (when text
-        (describe-features cat lex base text types
-          (lambda (pairs line limited &optional (subject x))
-            (loop for (p v) in pairs for row = (list (list p subject v) :description title line)
-                  do (cond ((not (equal x subject)) (push row varieties))
-                           (limited (push row notes))
-                           (t (push row rows)))))))
-      (infobox-values cat lex title
-        (lambda (pairs source line)
-          (loop for (p v) in pairs unless (find p (append rows notes) :key #'caar :test #'equal)
-                do (push (list (list p x v) :description source line) rows)))))
+         rows notes varieties boxes)
+    (dolist (leaf (editions cat))
+      (multiple-value-bind (text title) (feature-article leaf x)
+        (when text
+          (describe-features cat lex base text types
+            (lambda (pairs line limited &optional (subject x))
+              (loop for (p v) in pairs
+                    for row = (cons (list p subject v) (description-source leaf title line))
+                    do (cond ((not (equal x subject)) (push row varieties))
+                             (limited (push row notes))
+                             (t (push row rows)))))))
+        (infobox-values leaf lex title
+          (lambda (pairs source line)
+            (loop for (p v) in pairs
+                  do (push (cons (list p x v) (description-source leaf source line)) boxes))))))
+    ;; Prefer direct prose from either edition over template defaults.
+    (dolist (row (nreverse boxes))
+      (unless (find (caar row) (append rows notes) :key #'caar :test #'equal)
+        (push row rows)))
     (loop for (nil . source) in (ontology-rows cat q 64) do
       (loop for (p v) in (feature-id-p d (fourth source))
             do (push (cons (list p x (value-label lex p v)) source) rows)))
@@ -367,17 +390,18 @@
 (defun feature-examples (d field x &optional value)
   ;; Examples witness a possibility. Keep each variety’s values together.
   (let ((cat (dialog-catalog d)) examples evidence)
-    (loop for (link . title) in (catalog-rows cat (list "is" :x x) :limit 16)
+    (loop for (link . ref) in (wiki-rows cat (list "is" :x x) :limit 16)
+          for title = (second ref)
           for (p item kind) = link
           when (and (equal p "is") (equal kind x) (equal item (string-downcase title))
-                    (class-report-p cat title link)) do
+                    (class-report-p (source-edition cat ref) title link)) do
       (let* ((facts (recall d (list field item :y)))
              (words (mapcar #'third (distinct-values facts))))
-        (when (and words (or (null value) (find value facts :key #'third :test #'equal))
-                   (not (assoc words examples :test #'equal)))
-          (tell (dialog-world d) link (list :wiki title))
-          (push (cons words title) examples)
-          (setf evidence (append evidence (cons link facts)))))
+        (when (and words (or (null value) (find value facts :key #'third :test #'equal)))
+          (tell (dialog-world d) link ref)
+          (unless (assoc words examples :test #'equal)
+            (push (cons words title) examples)
+            (setf evidence (append evidence (cons link facts))))))
       until (>= (length examples) 2))
     (when examples
       (setf (dialog-support d) evidence)

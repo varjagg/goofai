@@ -1,5 +1,6 @@
-;; ./chat [archive.sqlite | paragraphs.txt | dump.xml[.bz2] [pages]]
+;; ./chat [archive.sqlite [english.sqlite] | paragraphs.txt | dump.xml[.bz2] [pages]]
 ;; ./chat --index archive.sqlite dump.xml.bz2 [shard.xml-pNNpNN.bz2 ...] [opencyc.owl.gz]
+;; ./chat --merge enwiki.sqlite part1.sqlite [part2.sqlite ...]
 ;; sbcl --script run.lisp [paragraphs.txt | dump.xml[.bz2] [pages [subject]] | --lab]
 (require :asdf)
 (unless (find-package :ql) (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
@@ -19,11 +20,13 @@
 
 (let ((args (uiop:command-line-arguments)))
   (when (equal (first args) "--chat") (pop args))
-  (when (equal (first args) "--index")
+  (when (member (first args) '("--index" "--merge") :test #'equal)
     (handler-case
         (progn
-          (unless (cddr args) (error "Usage: ./chat --index DATABASE.sqlite DUMP.xml.bz2 [more dumps...] [opencyc.owl.gz]"))
-          (update-archive (second args) (cddr args)))
+          (unless (cddr args) (error "Usage: ./chat ~A DATABASE.sqlite INPUT [more inputs...]" (first args)))
+          (if (equal (first args) "--merge")
+              (progn (load-archive) (merge-archives (second args) (cddr args)))
+              (update-archive (second args) (cddr args))))
       #+sbcl (sb-sys:interactive-interrupt ()
                (format *error-output* "~&Stopped. Run the same command to resume.~%")
                (uiop:quit 130))
@@ -34,22 +37,25 @@
 
 (destructuring-bind (&optional file pages subject) (uiop:command-line-arguments)
   (cond ((equal file "--chat")
-         (let* ((path (or pages (simplewiki-dump)))
+         (let* ((path (or pages
+                          (unless (or (probe-file (simplewiki-dump)) (probe-file (simplewiki-archive)))
+                            (english-archive))
+                          (simplewiki-dump)))
                 (w (make-world))
                 (cat (cond ((and (not pages) (not (probe-file path)) (not (probe-file (simplewiki-archive))))
                             (format t "~&No default dump found. Starting with an empty notebook.~%") nil)
                            ((member (pathname-type path) '("sqlite" "sqlite3" "db") :test #'string-equal)
                             (load-archive)
-                            (open-archive path))
+                            (open-archive path :english subject))
                            ((member (pathname-type path) '("xml" "bz2") :test #'string-equal)
                             (open-catalog :input path :limit (and subject (parse-integer subject))))
                            (t (read-corpus w path) nil))))
            (unwind-protect
                 (progn
-                  (when cat
-                    (multiple-value-bind (articles pages) (catalog-count cat)
+                  (dolist (leaf (editions cat))
+                    (multiple-value-bind (articles pages) (catalog-count leaf)
                       (format t "~&~A is ready. ~:D articles with prose~@[ from ~:D pages~].~@[ OpenCyc adds ~:D concepts.~]~%"
-                              (catalog-label cat) articles pages (ontology-count cat))))
+                              (catalog-label leaf) articles pages (ontology-count leaf))))
                   (chat (make-dialogue :world w :catalog cat)))
              (close-catalog cat))))
         ((equal file "--lab")

@@ -121,7 +121,7 @@
   ;; A minimal hitting set: every refutation must lack at least one conjunct.
   (let ((pool (set-difference (common-properties w yes) (cons head body) :test #'equal))
         solutions)
-    (labels ((present (p env) (gethash (ground p env) (sources w)))
+    (labels ((present (p env) (fact-sources w (ground p env)))
              (cover (remaining chosen fuel)
                (unless (some (lambda (s) (subsetp s chosen :test #'equal)) solutions)
                  (cond ((null remaining)

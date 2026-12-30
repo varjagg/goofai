@@ -11,8 +11,9 @@ or remote services.
 Run `./chat`. With the files below in `~/datasets/`, the default knowledge
 base combines Wikipedia observations and the OpenCyc class hierarchy in
 `.goofai/simplewiki.sqlite`. The first import takes several minutes. Subsequent
-sessions reuse the database. Everything runs locally with SBCL, Quicklisp,
-CL-PPCRE, CFFI, SQLite 3.35 or newer, `bzip2` and `gzip`.
+sessions reuse the database. If `~/datasets/enwiki/enwiki.sqlite` exists,
+the same command also opens full English Wikipedia. Everything runs locally
+with SBCL, Quicklisp, CL-PPCRE, CFFI, SQLite 3.31 or newer, `bzip2` and `gzip`.
 
 - `simplewiki.xml.bz2` is the Simple English Wikipedia pages-articles dump.
 - `opencyc-2012-05-10-readable.owl.gz` is the [OpenCyc readable OWL export](https://github.com/therohk/opencyc-kb).
@@ -57,23 +58,58 @@ command to reuse the committed Wikipedia pages and restart the ontology step.
 
 ## Full English Wikipedia
 
-Use an existing directory on a local drive with room for both the compressed
-snapshot and the index. I would allow 100 GiB to start. This is a planning
-estimate. The SQLite database size depends on the prose and extracted facts.
-Run these commands from the project directory, substituting your own path.
+Use a local drive with room for both the compressed snapshot and the index.
+The December 2026 snapshot used about 27 GB for the download and 24 GB for
+the English database. Allow extra space for temporary files and any parallel
+workers. From the project directory, run
 
 ```sh
-./enwiki /Volumes/External/Wikipedia
-./chat /Volumes/External/Wikipedia/enwiki.sqlite
+mkdir -p ~/datasets/enwiki
+./enwiki ~/datasets/enwiki
+./chat
 ```
 
-The first command downloads [Wikimedia's English article snapshot](https://dumps.wikimedia.org/enwiki/latest/)
+`./enwiki` downloads [Wikimedia's English article snapshot](https://dumps.wikimedia.org/enwiki/latest/)
 one compressed part at a time, verifies each against the [published checksums](https://dumps.wikimedia.org/enwiki/latest/enwiki-latest-sha1sums.txt)
 and builds the index. It saves the dated list in `enwiki-shards.sha1` so the
 same command can resume after interruption. It retains the downloaded files.
 Use a fresh directory for a new snapshot. Only this download command needs
 network access. The archive reader uses SBCL, Quicklisp, CL-PPCRE, CFFI,
-SQLite 3.35 or newer and `bzip2`. Downloading also uses `curl` and `shasum`.
+SQLite 3.31 or newer and `bzip2`. Downloading also uses `curl` and `shasum`.
+
+The default `./chat` and `(open-catalog)` use one working graph for the
+available sources. Each edition keeps its own titles, redirects, prose and
+citations. A fact reported twice gets two sources and counts as one observation.
+For example, ask “Is mouthwash a tangible thing?” and then “Why?” English
+Wikipedia describes mouthwash as a liquid, Simple Wikipedia describes a liquid
+as a form of matter, and OpenCyc places matter under tangible things.
+
+“Who is …?” and “What is …?” prefer a short Simple Wikipedia introduction.
+To choose the edition, ask “What does English Wikipedia say about Afghanistan?”
+or “What does Simple Wikipedia say about Afghanistan?” “Tell me more” continues
+in that edition. A passage search like “What does Australia say about public
+broadcasters?” checks both editions in order.
+
+Try “Who were Stalin’s parents?”, “Who was his mother?” or “Who was father
+to Lenin?” Follow up with “Why?” to see the sources. GoofAI reads linked
+names and labels in Wikipedia infoboxes and looks for relationships in the
+prose. It can use the class hierarchy to look for a father among the listed
+parents. It checks the candidate’s own biography when a pronoun or an
+unlabelled group leaves the relationship unclear. List order alone never
+determines a person’s role.
+
+Ask “Is Hitler alive?”, “Was he alive in 1940?” or “When did he die?”
+and follow up with “Why?” GoofAI compares years from the introductions and
+categories of biographies. You can also teach it “Mira was born in 1910.
+Mira died in 1980.” A class such as “living thing” cannot establish that
+an individual is alive today. A “Living people” category establishes only
+what the page reported at its revision date. The reader leaves conflicting
+dates and questions within the year of death unresolved.
+
+For a custom location, use `./chat .goofai/simplewiki.sqlite /data/enwiki.sqlite`
+or `(open-archive ".goofai/simplewiki.sqlite" :english "/data/enwiki.sqlite")`.
+Passing a single database to `./chat` or `open-archive` opens just that database.
+Use `(open-catalog :english nil)` to leave the default English overlay out.
 
 If you already have the article XML, skip the download. Supply either the
 combined file or the individual article parts from one snapshot.
@@ -90,12 +126,17 @@ the command skips completed parts and decompresses the interrupted part up
 to its checkpoint. While the import runs, a second terminal can query
 committed pages. Answers can change as articles and redirects arrive.
 
+On a many-core machine, workers can each run `./chat --index` on a single
+English XML part with a separate output database. Combine finished parts
+with `./chat --merge /data/enwiki.sqlite part1.sqlite part2.sqlite`. This
+needs extra disk space for the worker databases. The merge commits each
+part together with its source metadata and skips previously merged inputs.
+Use one writer per database and keep each snapshot separate.
+
 The English archive keeps cleaned introductions, body prose, redirects and
 links from disambiguation pages. The prose reader generally skips templates,
 tables, lists and reference sections. It extracts a subset of facts from sentences that
-name the article subject. Try “What does Australia say about public broadcasters?”
-to search a specific article for a literal phrase. “Tell me more” continues
-from that passage. “Why?” gives the source of the previous answer.
+name the article subject. “Why?” gives the source of the previous answer.
 
 The same workflow works with smaller local dumps. From Lisp, load the
 optional system and close the database when finished.
@@ -166,7 +207,7 @@ Ask “What features does gold have?”, “How does honey taste?” or
 property itself.
 
 Enter one turn per line. Type `help` for examples or `quit` to exit.
-Statements you teach it live in the current conversation. Both source indexes
+Statements you teach it live in the current conversation. The source indexes
 persist between runs. To start a conversation from a Lisp REPL, load the
 system as below, then use
 
@@ -183,6 +224,100 @@ system as below, then use
 `(chat *w*)` also works with any world you have populated yourself.
 Use `(ask *w* "...")` for a single turn. A dialogue retains the subject
 and evidence across turns, so pronouns and “Why?” can refer to a previous answer.
+
+## Context and change
+
+Ask “Was Bonn the capital of West Germany in 1980?” or “Who was the US
+president in 2010?” Follow up with “Why?” Wikipedia redirects let the
+reader recognize “US president” as “president of the United States”.
+You can then ask “Who was the president in 2018?” Without a preceding
+answer for that office, chat asks which country or organization you mean.
+
+The reader uses lists of officeholders to find biographies, then checks
+the prose for dated terms. When a biography names an office and the next
+sentence gives dates for the same person and role, “Why?” shows both
+sentences. Each term has its own interval. Two terms can include the same
+year, and a gap between terms stays open.
+
+Try the following in a fresh `./chat /dev/null` session.
+
+```text
+The gate is open in Oslo.
+The gate is not open in Bergen.
+Is the gate open?
+Is the gate open in Bergen?
+Why?
+What contexts have you learned?
+```
+
+Each source can have its own time interval, location, condition, temperature,
+pressure, perspective or modality. You can combine qualifiers, as in
+“Water boils at 100 C under 1 atm” or “According to Ada, the gate is open
+when dry.” Conditions and measurements use matching words and units.
+Years are inclusive. “Before” and “after” exclude the named year. An
+undated past report can be preserved with an unknown time. Unqualified
+assertions made with `tell` are general premises. For historical chat
+questions, GoofAI withholds undated individual descriptions and treats
+generic statements such as “Dogs are animals” as background knowledge.
+“Now”, “today” and “still” request current evidence. An unqualified
+classification question can return an undated OpenCyc membership.
+
+A proof must have compatible evidence covering the whole question. Opposing
+reports that overlap remain visible as a conflict. For a contrast, GoofAI
+looks for minimal sets of up to three conditions that separate the reports.
+It checks the same distinction on other subjects and keeps counterexamples.
+A difference in possible officeholders suggests a comparison without
+establishing that the office is unique. “What contradictions have you found?”
+shows the current proposals. Their explanations are about the observations
+available in this conversation.
+
+### Learning a transition
+
+```text
+Aster was not active in 1990.
+Aster underwent a launch in 1991.
+Aster was active in 1992.
+Birch was not active in 2000.
+Birch underwent a launch in 2001.
+Birch was active in 2002.
+Cedar underwent a launch in 2010.
+What transitions have you learned?
+Was Cedar active in 2012?
+Why?
+Cedar was not active in 2011.
+What transitions have you learned?
+Was Cedar active in 2012?
+```
+
+The first answer about Cedar is a conjecture. The additional observation
+refutes the rule, so the prediction disappears. The learner looks for
+opposite states on either side of an isolated event, using plain year
+qualifiers. Applying a rule requires two independent subjects and no
+counterexample. An event and a nearby change do not establish causation.
+Predictions never become training observations. New evidence or a withdrawal
+causes the next query to reconsider the applicable rules.
+
+### Querying evidence from Lisp
+
+```lisp
+(in-package :goofai)
+(let ((w (make-world)))
+  (tell w '("is" "rin" "pilot") :roster '(:from 1990 :to 1998))
+  (tell w '("can" "pilot" "fly") :manual '(:from 1994 :to 2000))
+  (print (solve-contexts w '("is" "rin" :kind) '("can" :kind "fly")))
+  (with-context '(:from 1995 :to 1995) (print (why w '("is" "rin" "pilot"))))
+  (forget w '("is" "rin" "pilot") :roster '(:from 1990 :to 1998)))
+```
+
+`solve-contexts` returns each binding, the common scope (1994–1998 here)
+and the exact evidence rows. `assertions` returns all rows, including
+observations outside the current scope. `with-context` restricts ordinary
+queries and discovery. Pass the scope explicitly to `tell` when recording a
+new observation. Query `context-repairs`, `transition-rules` and
+`transition-prediction` for the symbolic proposals and witnesses.
+`bounded-state` compares a query interval against a single episode's
+start, finish and optional last observation. The biography reader supplies
+birth and death as the two boundaries for that comparison.
 
 ## Learning a new property
 
@@ -231,8 +366,11 @@ the subject's prose and linked infobox when asked. It can quote a condition
 or describe a part, such as a tiger's fur. These readings are heuristic.
 Some names have several senses and the reader can miss a qualification.
 
-The vocabulary is built in memory on demand. Existing archives need no
-reindexing. Use `(feature-names *dialog*)` and `(feature-values *dialog* "taste")`
+The vocabulary is built on demand. When both Wikipedia editions are open,
+GoofAI caches the shared vocabulary in `.goofai/vocabulary.sexp` so the next
+session can skip reading thousands of definitions. It rebuilds the cache
+when the source files or Lisp code change. The cache contains no dialogue.
+Existing archives need no reindexing. Use `(feature-names *dialog*)` and `(feature-values *dialog* "taste")`
 to inspect it. Both functions also accept a notebook world.
 
 ## How a question drives discovery
@@ -299,7 +437,7 @@ can hide relevant evidence. The English reader can also misinterpret a name,
 tense or definition. Ask “Why?” to inspect the premises and sources.
 
 Asking for concepts or patterns runs discovery on the conversation's graph.
-It includes the relevant facts recalled from both indexes during the dialogue.
+It includes the relevant facts recalled from all open sources during the dialogue.
 
 ## Run the discovery demos
 
@@ -367,8 +505,9 @@ No observation about the robin was added in the process.
   `:both` or `:unknown`. Conflicting observations are retained and excluded
   from use as premises. For a declared function, a different
   observed output refutes a prediction. Use `(make-world :functions '("reverse"))`.
-- `tell` takes a world, a triple and an optional source. `forget` withdraws a
-  triple. Changing the observations clears the learned theory. `discover`
+- `tell` takes a world, a triple, an optional source and an optional scope.
+  `forget` withdraws a triple or one specified source and scope.
+  Changing the observations clears learned theories across scopes. `discover`
   rebuilds it. `facts` and `solve` always query the observation graph.
 - A rule's `clause` lists the conclusion first, followed by conjunctive premises.
   The search reconstructs edges along paths in either direction. It tries both
@@ -399,7 +538,7 @@ No observation about the robin was added in the process.
 
 ## Local text and Simple Wikipedia
 
-`read-text` returns extracted triples and skipped sentences. `read-corpus`
+`read-text` returns extracted triples, skipped sentences and evidence rows. `read-corpus`
 reads UTF-8, one paragraph per line. The shallow English grammar recognizes
 definitions, roles, comparisons, some negations, verbs and local pronouns.
 It can misread names, qualifiers, tense, plural forms and pronoun references.

@@ -1,7 +1,7 @@
 (in-package #:goofai)
 
 (defstruct (dialogue (:conc-name dialog-))
-  (world (make-world)) catalog topic support explanation (offset 0) (generics (table))
+  (world (make-world)) catalog topic support explanation context evidence pending-role edition (offset 0) (generics (table))
   (plurals (table)) (observations (table)))
 
 (defun first-n (items n) (loop for x in items repeat n collect x))
@@ -53,18 +53,18 @@
 
 (defun redirect (d word)
   ;; A topical redirect alone is insufficient evidence of synonymy.
-  (let* ((cat (dialog-catalog d))
-         (to (catalog-link cat word))
-         (other (other-number word)))
-    (when (and to (not (equal word to))
-               (not (catalog-title cat word))
-               (not (catalog-rows cat (list :p word :v) :limit 1)))
-      (cond ((and (not (equal word other)) (equal to (catalog-link cat other)))
-             (list "redirect" word to))
-            ((definition-alias-p cat word to) (list "alias" word to))))))
+  (dolist (cat (editions (dialog-catalog d)))
+    (let ((to (catalog-link cat word)) (other (other-number word)))
+      (when (and to (not (equal word to))
+                 (not (catalog-title cat word))
+                 (not (catalog-rows cat (list :p word :v) :limit 1)))
+        (cond ((and (not (equal word other)) (equal to (catalog-link cat other)))
+               (return (values (list "redirect" word to) cat)))
+              ((definition-alias-p cat word to)
+               (return (values (list "alias" word to) cat))))))))
 
-(defun demonym-p (d word)
-  (find "demonym of" (catalog-rows (dialog-catalog d) (list "demonym of" word :v) :limit 1)
+(defun demonym-p (d word &optional (cat (dialog-catalog d)))
+  (find "demonym of" (catalog-rows cat (list "demonym of" word :v) :limit 1)
         :key #'caar :test #'equal))
 
 (defun people-name (d key)
@@ -76,7 +76,7 @@
 
 (defun known-p (d key)
   (let ((cat (dialog-catalog d)))
-    (or (matches (dialog-world d) (list :p key :y))
+    (or (candidates (dialog-world d) (list :p key :y))
         (matches (dialog-world d) (list "is" :x key))
         (catalog-title cat key)
         (catalog-rows cat (list :p key :y) :limit 1)
@@ -115,16 +115,27 @@
 
 (declaim (ftype function feature-rows feature-p feature-id-p property-value))
 
+(defun description-scope (source)
+  ;; Re-read qualifiers on the actual passage. The compact index does
+  ;; not retain them in its triples.
+  (when (and (consp source) (eq (first source) :description) (stringp (third source)))
+    (let ((text (string-right-trim " ." (third source))))
+      (when (< (length text) 480)
+        (nth-value 1 (split-qualifiers text))))))
+
 (defun recall (d pattern &optional (limit 12))
-  ;; Copy only the relevant evidence into the dialogue's working graph.
-  (let ((w (dialog-world d)) (cat (dialog-catalog d)))
-    (loop for (fact . source) in (if (and (stringp (second pattern)) (feature-p d (first pattern)))
-                                      (feature-rows d (first pattern) (second pattern))
-                                      (append (catalog-rows cat pattern :limit limit)
-                                              (ontology-rows cat pattern limit)))
-          when (nth-value 1 (bind pattern fact nil))
-            do (tell w fact (if (consp source) source (list :wiki source)))
-               (when (zerop (decf limit)) (return)))
+  ;; Budget facts, not sources. A second witness for an admitted fact is
+  ;; still useful even when the rest of the neighborhood is already full.
+  (let* ((w (dialog-world d)) (cat (dialog-catalog d)) (admitted (table))
+         (rows (if (and (stringp (second pattern)) (feature-p d (first pattern)))
+                   (feature-rows d (first pattern) (second pattern))
+                   (interleave (list (wiki-rows cat pattern :limit limit)
+                                     (ontology-rows cat pattern limit))))))
+    (loop for (fact . source) in rows
+          when (and (or (< (hash-table-count admitted) limit) (gethash fact admitted))
+                    (nth-value 1 (bind pattern fact nil)))
+            do (setf (gethash fact admitted) t)
+               (tell w fact source (description-scope source)))
     (reverse (facts w pattern))))
 
 (defun indefinite (s)
@@ -135,15 +146,15 @@
   ;; Coordinated modifiers take no article.
   (and (ppcre:scan "^[a-z-]+$" word)
        (not (equal "1" (fourth (ontology-term cat word))))
-       (loop for (origin title) in sources
-             thereis (and (eq origin :wiki)
+       (loop for ref in sources
+             thereis (and (eq (car ref) :wiki)
                           (ppcre:scan (format nil "(?i)\\ban? (?:[a-z-]+, )*~A, [a-z-]+[ ,]" word)
-                                      (or (article cat (string-downcase title)) ""))))))
+                                      (or (article (source-edition cat ref) (string-downcase (second ref))) ""))))))
 
 (defun describe-relation (d fact &optional (plural (gethash (second fact) (dialog-plurals d))))
   (destructuring-bind (relation x y) fact
     (let* ((neg (negativep relation)) (p (if neg (subseq relation 1) relation))
-           (refs (remove-if-not #'consp (gethash fact (sources (dialog-world d)))))
+           (refs (remove-if-not #'consp (fact-sources (dialog-world d) fact)))
            (cyc (assoc :cyc refs))
            (name (cond ((keywordp x) (symbol-name x))
                        ((member p '("demonym of" "redirect" "alias" "sense") :test #'equal)
@@ -172,10 +183,10 @@
               ((equal p "is")
                (format nil "~A ~:[~;not ~]~A" (if plural "are" "is") neg
                        (cond ((keywordp y) obj)
-                             ((or (scale-words y) (and cyc (feature-id-p d (fourth cyc)))
+                             ((or (member y '("alive" "dead" "deceased" "living") :test #'equal)
+                                  (scale-words y) (and cyc (feature-id-p d (fourth cyc)))
                                   (and (vocabulary (dialog-world d))
-                                       (assoc fact (gethash y (lexicon-bare (vocabulary (dialog-world d))))
-                                              :test #'equal))
+                                       (gethash y (lexicon-bare (vocabulary (dialog-world d)))))
                                   (listed-modifier-p (dialog-catalog d) refs y)) obj)
                              ((and plural (equal x (phrase x))
                                    (not (ppcre:scan "(?:group|nation|family)$" obj)))
@@ -192,6 +203,11 @@
                         (if (or (find #\Space obj) (ppcre:scan "(?:s$|^(?:fur|hair|water|milk|blood|food|air|meat|teeth|feet|children|fish)$)" obj))
                             obj (indefinite obj))))
               ((equal p "former capital of") (format nil "was ~:[~;not ~]the capital of ~A" neg proper))
+              ((equal p "birth year") (format nil "was born in ~A" y))
+              ((equal p "death year") (format nil "died in ~A" y))
+              ((equal p "alive in") (format nil "was listed as living in ~A" y))
+              ((equal p "event") (format nil "experienced ~A" (indefinite y)))
+              ((equal p "does") (format nil "does ~:[~;not ~]~A" neg y))
               ((equal p "born in") (format nil "was ~:[~;not ~]born in ~A" neg proper))
               ((equal p "live in") (format nil "~A ~A" (if neg "does not live in" "lives in") proper))
               ((or (equal p "in") (ppcre:scan " (?:of|than|in|by)$" p))
@@ -204,8 +220,20 @@
                            (if (ppcre:scan "(?:ch|sh|s|x|z)$" (subseq p 0 end)) "es" "s")
                            (subseq p end) obj))))))))
 
+(defun scoped-sentence (d fact scope)
+  (let* ((*context* scope)
+         (past (or (eq (getf scope :time) :unknown)
+                   (and (getf scope :to) (< (getf scope :to) (nth-value 5 (get-decoded-time))))))
+         (s (describe-relation d fact)))
+    (format nil "~A~@[ ~A~]."
+            (if past (ppcre:regex-replace " is " s " was ") s)
+            (when scope (context-phrase scope)))))
+
 (defun sentences (d facts)
-  (format nil "~{~A.~^ ~}" (mapcar (lambda (f) (describe-relation d f)) facts)))
+  (format nil "~{~A~^ ~}"
+          (loop for f in facts collect
+            (scoped-sentence d f (unless (member (car f) '("birth year" "death year" "alive in") :test #'equal)
+                                   *context*)))))
 
 (defun proof-sentences (d facts)
   ;; Earlier plural questions must not change the wording of later proofs.
@@ -232,30 +260,26 @@
           ((> (length piece) 540) (concatenate 'string (subseq piece 0 537) "..."))
           (t piece))))
 
-(defun source-label (d)
-  (if (dialog-catalog d) (catalog-label (dialog-catalog d)) "Wikipedia"))
-
-(defun article-source (d title)
-  (format nil "~A, “~A”" (source-label d) title))
+(defun article-source (leaf title)
+  (format nil "~A, “~A”" (catalog-label leaf) title))
 
 (defun other-usage (d word)
   ;; Look for an explicit usage note in the other entries for the same word.
-  (let ((cat (dialog-catalog d)) (prefix (concatenate 'string word " (")))
+  (dolist (cat (editions (dialog-catalog d)))
     (loop for title in (meanings cat word) for key = (string-downcase title)
-          when (and (uiop:string-prefix-p prefix key) (catalog-title cat key)) do
+          when (and (uiop:string-prefix-p (concatenate 'string word " (") key) (catalog-title cat key)) do
             (loop for line in (article-sentences (article cat key)) repeat 3 do
               (ppcre:register-groups-bind (name meaning)
                   ("(?i)^(.+?) (?:may|can) (?:also )?(?:be used to )?(?:refer to|mean) (.+)$" line)
                 (when (equal word (phrase name))
                   (return-from other-usage
-                    (values meaning (format nil "~A — ~A" (article-source d title) line)))))))))
+                    (values meaning (format nil "~A — ~A" (article-source cat title) line)))))))))
 
-(defun lead-quote (cat title fact)
-  (let ((lead (article cat (string-downcase title))))
-    (when lead
-      (multiple-value-bind (fs quotes) (lead-facts title lead)
-        (let ((line (cdr (assoc fact (pairlis fs quotes) :test #'equal))))
-          (if line (ppcre:regex-replace-all " +," line ",") (excerpt lead)))))))
+(defun lead-quote (cat title fact &optional (lead (article cat (string-downcase title))))
+  (when lead
+    (multiple-value-bind (fs quotes) (lead-facts title lead)
+      (let ((line (cdr (assoc fact (pairlis fs quotes) :test #'equal))))
+        (if line (ppcre:regex-replace-all " +," line ",") (excerpt lead))))))
 
 (defun citation (d source fact)
   (cond ((atom source) "This was supplied directly.")
@@ -268,32 +292,34 @@
                          ((equal rel "owl:equivalentClass") "is equivalent to")
                          (t "is a subclass of")) right)))
         ((eq (car source) :description)
-         (format nil "~A — ~A" (article-source d (second source)) (third source)))
+         (format nil "~A — ~A" (article-source (source-edition (dialog-catalog d) source)
+                                             (second source)) (third source)))
         ((eq (car source) :wiki)
-         (let* ((cat (dialog-catalog d)) (title (second source)) (fact (or (third source) fact))
-                (ref (article-source d title)) (quote (catalog-quote cat title fact)))
-           (cond (quote (format nil "~A — ~A" ref quote))
+         (let* ((cat (source-edition (dialog-catalog d) source))
+                (title (second source)) (fact (or (third source) fact))
+                (ref (article-source cat title)))
+           (cond ((equal (first fact) "sense")
+                  (format nil "~A lists “~A” as one meaning." ref (named d (third fact))))
+                 ((equal (first fact) "alias")
+                  (format nil "~A — ~A" ref (first (article-sentences (article cat (third fact))))))
+                 ((equal (first fact) "redirect")
+                  (format nil "~A redirects “~A” and “~A” to “~A”." (catalog-label cat)
+                          title (initial (other-number (second fact))) (named d (third fact))))
                  ((equal (first fact) "demonym of")
                   (format nil "~A lists “~A” as a demonym." ref (named d (second fact))))
-                 (t (format nil "~A~@[ — ~A~]" ref (lead-quote cat title fact))))))
+                 (t (format nil "~A~@[ — ~A~]" ref (or (catalog-quote cat title fact)
+                                                         (lead-quote cat title fact)))))))
         ((eq (car source) :you) (format nil "You told me “~A”." (second source)))
         ((stringp (car source)) (format nil "From “~A” — ~A" (car source) (second source)))
         (t (format nil "I read “~A”." (second source)))))
 
 (defun explain-answer (d)
-  (let ((lines (loop for fact in (dialog-support d)
-                     for sources = (gethash fact (sources (dialog-world d)))
-                     if (equal (first fact) "sense")
-                       collect (format nil "~A lists “~A” as one meaning."
-                                       (article-source d (named d (second fact))) (named d (third fact)))
-                     else if (equal (first fact) "alias")
-                       collect (format nil "~A — ~A" (article-source d (named d (third fact)))
-                                       (first (article-sentences (article (dialog-catalog d) (third fact)))))
-                     else if (equal (first fact) "redirect")
-                       collect (format nil "~A redirects “~A” and “~A” to “~A”." (source-label d)
-                                       (named d (second fact)) (named d (other-number (second fact)))
-                                       (named d (third fact)))
-                     else append (loop for source in sources repeat 3 collect (citation d source fact)))))
+  (let* ((*context* (dialog-context d))
+         (*source-filter* (when (or (getf *context* :from) (getf *context* :to)) 'historical-source-p))
+         (lines (append (loop for (fact nil source) in (dialog-evidence d) collect (citation d source fact))
+                        (loop for fact in (dialog-support d)
+                              append (loop for source in (fact-sources (dialog-world d) fact)
+                                           repeat 3 collect (citation d source fact))))))
     (if (or lines (dialog-explanation d))
         (format nil "~{~A~^~%~}" (remove-duplicates (remove nil (cons (dialog-explanation d) lines))
                                                    :key (lambda (s) (string-right-trim "." s))
@@ -311,16 +337,136 @@
           when (uiop:string-prefix-p prefix key) collect (cdr entry) into names
           until (= 5 (length names)) finally (return names))))
 
-(defun lookup-article (d topic &optional full)
-  ;; A redirect is enough to locate a page. It is not a class assertion.
+(defun edition-article (d cat topic &optional full)
+  ;; Follow redirects within one edition without changing the conversation.
+  (loop with seen for key = topic then (string-trim " " (substitute #\Space #\_ link))
+        for link = (catalog-link cat key) until (member key seen :test #'equal) do
+    (when (or (not link) (catalog-title cat key) (demonym-p d key cat))
+      (multiple-value-bind (text title) (article cat key full)
+        (return (values text title key))))
+    (push key seen)))
+
+(defun lookup-article (d topic &optional full (layers (editions (dialog-catalog d))))
   (setf (dialog-topic d) topic)
-  (let ((cat (dialog-catalog d)) (key topic) seen)
-    (loop for link = (catalog-link cat key) until (member key seen :test #'equal) do
-      (when (or (not link) (catalog-title cat key) (demonym-p d key))
-        (setf (dialog-topic d) key)
-        (return (article cat key full)))
-      (push key seen)
-      (setf key (string-trim " " (substitute #\Space #\_ link))))))
+  (dolist (cat layers)
+    (multiple-value-bind (text title key) (edition-article d cat topic full)
+      (when text
+        (setf (dialog-topic d) key (dialog-edition d) cat)
+        (return (values text title cat))))))
+
+(defun role-kinds (d role)
+  ;; Use the class hierarchy to look for broader wording in biographies.
+  (let* ((cat (dialog-catalog d)) (pattern (list "is" role :kind)))
+    (remove-duplicates
+     (loop for ((p x y)) in (append (ontology-rows cat pattern 12 "rdfs:subClassOf")
+                                   (catalog-rows cat pattern :limit 12))
+           when (and (equal p "is") (equal x role) (ppcre:scan "^[a-z-]+$" y))
+             collect y)
+     :test #'equal)))
+
+(defun biography-subject-p (subject name title)
+  ;; A heading may omit middle names or be a redirect from an alternate name.
+  (or (member subject '("He" "She" "They") :test #'equal)
+      (equal subject title) (search name subject)
+      (let ((space (position #\Space name)))
+        (and space (uiop:string-prefix-p (subseq name 0 (1+ space)) subject)
+             (uiop:string-suffix-p subject (subseq name (position #\Space name :from-end t)))))))
+
+(defun role-witness (d name role owner)
+  ;; Check the candidate's introduction. A specific role can corroborate
+  ;; membership of a named group, never the reverse.
+  (let* ((who (ppcre:quote-meta-chars owner))
+         (relation (format nil "(?i)^(?:the )?(?:([a-z-]+) (?:of|to) (?:[a-z-]+ ){0,4}~A|~A['’]s ([a-z-]+))(?:\\W|$)"
+                           who who)))
+    (dolist (cat (editions (dialog-catalog d)))
+      (multiple-value-bind (lead title key) (edition-article d cat (string-downcase name))
+        (when lead
+          (loop for line in (article-sentences lead) repeat 4 do
+            (ppcre:register-groups-bind (subject pred)
+                ("^([^,;()]+?)(?: \\([^)]*\\))?(?:, (?:commonly |also |better )?known as [^,]+,)? (?:is|was) (.+)$" line)
+              (when (biography-subject-p subject name title)
+                (ppcre:register-groups-bind (direct possessive)
+                    (relation (ppcre:regex-replace "^.*\\bknown (?:as|for being) " pred ""))
+                  (let ((kind (string-downcase (or direct possessive))))
+                    (when (or (equal kind role) (member role (role-kinds d kind) :test #'equal))
+                      (return-from role-witness (values (description-source cat title line) key)))))))))))))
+
+(defun map-role-clues (d cat title text role emit)
+  ;; A broader class suggests candidates. Only a label or a separate
+  ;; witness can identify a more specific role in an unordered list.
+  (let* ((plural (plural-noun role))
+         (groups (mapcar #'plural-noun (role-kinds d role))))
+    (map-infobox-fields (page-xml cat title)
+      (lambda (field value)
+        (let ((direct (or (equal field role) (equal field plural))))
+          (when (or direct (member field groups :test #'equal)
+                    (search (format nil "(~A)" role) value :test #'char-equal))
+            (map-field-links value
+              (lambda (target name label)
+                (funcall emit target name (or direct (equal role label))
+                         (format nil "~A = ~A~@[ (~A)~]" field name label) nil)))))))
+    (let ((pattern (ppcre:create-scanner
+                    (format nil "\\b(?i:(?:(~A)['’]s|his|her|their) (~{~A~^|~}))(?:, | (?:is|was|are|were) | )(.+)"
+                            (ppcre:quote-meta-chars title) (list* role plural groups)))))
+      (loop for line in (article-sentences text) for n from 1 do
+        (ppcre:register-groups-bind (explicit field tail) (pattern line)
+          (let* ((group (not (string-equal field role)))
+                 (direct (and explicit (or (not group) (string-equal field plural)))))
+            (loop for item in (if group (ppcre:split ", (?:and )?| and " (subseq tail 0 (position #\; tail))) (list tail))
+                  repeat 12 do
+              (ppcre:register-groups-bind (name)
+                  ("^([A-Z][\\w'’-]+(?: [A-Z][\\w'’-]+){1,5})(?=[ ,.;(]|$)" item)
+                (funcall emit name name direct line n)))))))))
+
+(defun learn-roles (d topic role predicate)
+  (let ((world (dialog-world d)) found)
+    (dolist (cat (editions (dialog-catalog d)) (nreverse found))
+      (multiple-value-bind (text title key) (edition-article d cat topic :prose)
+        (when text
+          (map-role-clues d cat title text role
+            (lambda (target name direct line n)
+              (multiple-value-bind (ref person) (role-witness d target role title)
+                (let* ((key-name (string-downcase target))
+                       (fact (list predicate (or person key-name) key)))
+                  ;; A pronoun might refer to another person. Require a direct
+                  ;; field, a named owner, or confirmation in the other biography.
+                  (when (or direct ref (member fact found :test #'equal))
+                    (tell world fact (description-source cat title line :name name))
+                    (when ref (tell world fact ref))
+                    (when n (setf (dialog-edition d) cat (dialog-offset d) n))
+                    (pushnew fact found :test #'equal)))))))))))
+
+(defun role-display-name (d fact)
+  (or (loop for ref in (fact-sources (dialog-world d) fact)
+            when (and (consp ref) (eq (first ref) :description) (eq (fifth ref) :name))
+              return (sixth ref))
+      (named d (second fact))))
+
+(defun personal-role (d verb word owner)
+  (let* ((topic (refer d owner))
+         (role (or (car (rassoc word *number-forms* :test #'equal)) (singular word)))
+         (p (concatenate 'string role " of"))
+         (hits (or (recall d (list p :x topic)) (learn-roles d topic role p))))
+    (when hits
+      (setf (dialog-topic d) (third (first hits)) (dialog-support d) hits)
+      (let ((names (loop for f in hits collect (role-display-name d f)))
+            (past (member verb '("was" "were") :test #'equal)))
+        (format nil "~A ~A the ~A of ~A." (join names)
+                (if (cdr names) (if past "were" "are") (if past "was" "is"))
+                (if (cdr names) (plural-noun role) role) (named d (dialog-topic d)))))))
+
+(defun wiki-answer (d name subject)
+  (let* ((layers (editions (dialog-catalog d)))
+         (chosen (if name (find (format nil "~A Wikipedia" name) layers
+                                :key #'catalog-label :test #'string-equal)))
+         (key (if (and chosen (or (catalog-title chosen subject) (catalog-link chosen subject)))
+                  subject (refer d subject))))
+    (multiple-value-bind (text title leaf)
+        (lookup-article d key nil (if name (and chosen (list chosen)) layers))
+      (if text
+          (format nil "~A~%— ~A" (excerpt text d)
+                  (setf (dialog-explanation d) (article-source leaf title)))
+          "I couldn't find a Wikipedia article for that name."))))
 
 (defun ontology-evidence (d rows)
   (loop for (fact . source) in rows do (tell (dialog-world d) fact source))
@@ -354,19 +500,23 @@
 
 (defun about (d topic &optional more)
   (unless more (setf (dialog-offset d) 0))
-  (multiple-value-bind (lead title) (lookup-article d topic more)
+  (multiple-value-bind (lead title leaf)
+      (lookup-article d topic more (if (and more (dialog-edition d))
+                                       (list (dialog-edition d)) (editions (dialog-catalog d))))
     (let* ((fs (recall d (list :p topic :y)))
            (text (and lead (excerpt lead d)))
-           (user (loop for f in fs when (assoc :you (remove-if-not #'consp (gethash f (sources (dialog-world d)))))
+           (user (loop for f in fs when (assoc :you (remove-if-not #'consp (fact-sources (dialog-world d) f)))
                        collect f)))
       (cond (text
-             (setf (dialog-explanation d) (article-source d title))
+             (setf (dialog-explanation d) (article-source leaf title))
              (format nil "~A~%— ~A~@[~%You added this. ~A~]" text (dialog-explanation d)
                      (when (and user (not more)) (answer-facts d user))))
             (more "That's all I have from the article.")
             (user (answer-facts d user))
             ((meanings (dialog-catalog d) topic)
-             (setf (dialog-explanation d) (article-source d (named d topic)))
+             (setf (dialog-explanation d)
+                   (join (loop for cat in (editions (dialog-catalog d)) when (meanings cat topic)
+                               collect (article-source cat (named d topic)))))
              (format nil "“~A” can mean ~A." (named d topic)
                      (join (first-n (meanings (dialog-catalog d) topic) 5))))
             ((ontology-answer d topic))
@@ -377,17 +527,18 @@
 
 (defun passage (d topic term &optional fallback)
   ;; Return an attributed passage for details the structured reader skipped.
-  (multiple-value-bind (text title) (lookup-article d topic t)
-    (when text
-      (loop for line in (article-sentences text) for n from 1
-            for pos = (search term line :test #'char-equal)
-            when pos do
-              (setf (dialog-explanation d) (article-source d title) (dialog-offset d) n)
-              (let* ((start (max 0 (- pos 240))) (end (min (length line) (+ start 540))))
-                (return-from passage
-                  (format nil "~A — ~:[~;…~]~A~:[~;…~]" (dialog-explanation d)
-                          (plusp start) (subseq line start end) (< end (length line)))))))
-    (if fallback (about d topic) "I couldn't find that detail in the article.")))
+  (dolist (leaf (editions (dialog-catalog d)))
+    (multiple-value-bind (text title) (lookup-article d topic t (list leaf))
+      (when text
+        (loop for line in (article-sentences text) for n from 1
+              for pos = (search term line :test #'char-equal)
+              when pos do
+                (setf (dialog-explanation d) (article-source leaf title) (dialog-offset d) n)
+                (let* ((start (max 0 (- pos 240))) (end (min (length line) (+ start 540))))
+                  (return-from passage
+                    (format nil "~A — ~:[~;…~]~A~:[~;…~]" (dialog-explanation d)
+                            (plusp start) (subseq line start end) (< end (length line)))))))))
+  (if fallback (about d topic) "I couldn't find that detail in the article."))
 
 (defun reverse-query (d p object &optional kind)
   ;; Intersect two indexed relations before bringing examples into the graph.
@@ -397,7 +548,10 @@
     (when kind
       (loop for (nil x) in (facts w (list "is" :x kind))
             when (recall d (list p x object) 1) do (push x names)))
+    ;; A type and the relation it restricts can come from different sources.
     (loop for (f) in (append (catalog-rows cat q :limit 64 :kind kind)
+                             (when (and kind (or (overlay-p cat) (ontology-count cat)))
+                               (catalog-rows cat q :limit 64))
                              (ontology-rows cat q 64))
           when (equal p (car f)) do (push (second f) names))
     (let ((hits (loop for x in (nreverse names)
@@ -429,7 +583,7 @@
   ;; Add peers from the same category so discovery can form descriptions
   ;; even when the user has only named a single entity.
   (let ((w (dialog-world d)))
-    (when (and (not topic) (zerop (hash-table-count (sources w))))
+    (when (and (not topic) (zerop (hash-table-count (sources w))) (zerop (hash-table-count (scopes w))))
       (dolist (label (first-n (known-types (dialog-catalog d)) 4))
         (dolist (f (recall d (list "is" :x label) 8))
           (recall d (list :p (second f) :y) 6))))
